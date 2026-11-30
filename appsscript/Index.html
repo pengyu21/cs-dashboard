@@ -233,6 +233,11 @@
     .tile.zero .flag { display: none; }
     .flag.err { color: var(--warn); background: color-mix(in srgb, var(--warn) 13%, transparent); }
     .flag.err::before { background: var(--warn); }
+    /* 수집은 됐지만 일부 화면이 사람 로그인을 기다리는 경우(카카오 예약 관리자 추가인증 등).
+       미확인 0건이어도 보여야 하므로 zero 타일에서도 숨기지 않는다. */
+    .tile .flag.login { color: var(--warn); background: color-mix(in srgb, var(--warn) 13%, transparent); }
+    .tile .flag.login::before { background: var(--warn); }
+    .tile.zero .flag.login { display: inline-flex; }
     .tile .bal {
       margin-top: 11px; margin-bottom: 13px; padding-top: 10px;
       border-top: 1px dashed var(--border);
@@ -1584,12 +1589,17 @@
             '<div class="flag err">⚠️ 확인 필요</div>'
           : '<div class="num">' + num + '</div><div class="sub">' + sub + '</div>' +
             '<div class="flag">확인 필요</div>';
+        // 비고(note)에 '로그인 필요' 가 있으면(카카오 예약 세션 만료 → 관리자 추가인증)
+        // 숫자는 그대로 두고 카드에 '로그인 필요' 표식을 붙인다.
+        const needLogin = !failed && /로그인 필요/.test(c.note || "");
+        const loginFlag = needLogin
+          ? '<div class="flag login" title="' + esc(c.note) + '">⚠️ 로그인 필요</div>' : '';
         const cls = failed ? "failed" : (active ? "active" : "zero");
         const tip = failed && c.note ? ' title="' + esc(c.note) + '"' : '';
         return '<div class="tile ' + cls + '" style="--ch:' + color + '"' + tip + '>' +
           '<div class="thead"><span class="ico">' + icon(c.name) + '</span>' +
           '<span class="cname">' + esc(c.name) + '</span></div>' +
-          body + bal + (c.name === "카카오톡" ? waitingHtml(data.kakaoWaiting) : '') +
+          body + loginFlag + bal + (c.name === "카카오톡" ? waitingHtml(data.kakaoWaiting) : '') +
           '<a class="go" href="' + esc(url) + '" target="_blank" rel="noopener">바로가기 ↗</a>' +
         '</div>';
       }).join("");
