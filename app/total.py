@@ -963,7 +963,7 @@ class BrowserHub:
         why = why or getattr(ch, "login_error", "") or ""
         m, s = divmod(int(wait_sec), 60)
         when = (f"{m}분" + (f" {s}초" if s else "")) if m else f"{s}초"
-        return RuntimeError(f"자동 로그인 실패 — {when} 뒤 다시 시도"
+        return RuntimeError(f"{ch.LOGIN_FAIL_PREFIX}자동 로그인 실패 — {when} 뒤 다시 시도"
                             + (f" ({why})" if why else "") + hint)
 
     def collect(self, ch: "BaseChannel") -> list:
@@ -1008,7 +1008,8 @@ class BrowserHub:
                 if until and time.monotonic() < until:
                     left = int(until - time.monotonic()) + 1
                     when = (f"약 {left // 60 + 1}분" if left >= 60 else f"{left}초")
-                    raise RuntimeError(f"로그인 실패 백오프 중 — {when} 후 재시도")
+                    raise RuntimeError(f"{ch.LOGIN_FAIL_PREFIX}로그인 실패 백오프 중"
+                                       f" — {when} 후 재시도")
                 if tries >= max_try:
                     # 로그인은 됐다는데 목록이 계속 미로그인 → 다음 사이클에 다시
                     raise self._login_fail(
@@ -1119,6 +1120,9 @@ class BaseChannel(ABC):
     LOGIN_URL: str = ""     # 로그인 페이지
     LIST_URL: str = ""      # 상담 목록 페이지
     LOGIN_HELP: str = ""    # 로그인 실패 시 안내 문구(수동 로그인 방법 등)
+    # 로그인 실패 메시지 앞머리. '로그인 필요 — ' 로 두면 대시보드 카드에
+    # '로그인 실패' 대신 '로그인 필요' 로 뜬다(사람이 직접 로그인해야 하는 채널용).
+    LOGIN_FAIL_PREFIX: str = ""
     login_error: str = ""   # 마지막 자동 로그인 실패 사유(화면·시트 '비고'에 표시)
     _lookup_note: str = ""  # 폼 조회가 막힌 이유(알림창 문구/예외명) — 사유 보고용
     # 이번 로그인에서 '제출(로그인 클릭)'까지 갔는가.
@@ -3979,6 +3983,12 @@ class KakaoTalkChannel(BaseChannel):
     CAPTCHA_WAIT = 150      # 2단계 인증(앱 승인)을 사람이 처리할 시간
     LOGIN_SUBMIT_RETRY = 3  # 로그인 폼이 그대로 다시 뜰 때 submit 재시도 횟수
     LOGIN_HELP = "python kakao_login.py 실행 후 카카오톡 앱에서 2단계 인증 승인"
+    # 카카오는 세션이 하루 안에 끊겨 사람이 자주 다시 로그인해야 한다 →
+    # 자동 로그인이 안 되면 카드에 '로그인 필요' 로 띄운다.
+    LOGIN_FAIL_PREFIX = "로그인 필요 — "
+    # '카카오비즈니스 관리자 추가인증'(휴대폰 인증번호) 화면 문구.
+    # 인증번호 발송은 자동으로 누르지 않는다(사람이 직접 처리).
+    ADMIN_AUTH_TEXT = "관리자 추가인증"
     # 세션 만료 시 뜨는 '로그인할 카카오계정 선택'(간편로그인) 목록의 계정 항목
     ACCOUNT_PICK_SEL = "ul.list_easy a.wrap_profile"
     ACCOUNT_PICK_RETRY = 6  # 계정 클릭이 씹힐 때 재클릭 횟수(내 계정 클릭이라 위험 없음)
@@ -4013,6 +4023,21 @@ class KakaoTalkChannel(BaseChannel):
     def _at_login(driver) -> bool:
         u = driver.current_url
         return "accounts.kakao.com" in u or "/login" in u.lower()
+
+    def _at_admin_auth(self, driver) -> bool:
+        """'카카오비즈니스 관리자 추가인증' 화면인지(본문 글자로 판별)."""
+        try:
+            body = driver.execute_script(
+                "return document.body ? document.body.innerText : '';") or ""
+        except Exception:
+            return False
+        return self.ADMIN_AUTH_TEXT.replace(" ", "") in body.replace(" ", "")
+
+    def _admin_auth_error(self, driver) -> RuntimeError:
+        return RuntimeError(
+            "로그인 필요 — 카카오비즈니스 관리자 추가인증(휴대폰 인증번호) 화면입니다. "
+            "그 PC 브라우저에서 직접 인증해 주세요"
+            f" (현재 주소: {driver.current_url[:80]})")
 
     def is_logged_in(self, driver) -> bool:
         """URL 이 로그인 화면이 아니고, 로그인 폼·계정 선택 목록도 화면에 없어야 로그인 상태.
@@ -4336,14 +4361,19 @@ class KakaoTalkChannel(BaseChannel):
 
         self.header_cells["F1"] = ""            # 지난 사이클의 예약 경고는 매번 새로 판단
         try:
-            WebDriverWait(driver, 20).until(EC.presence_of_element_located(
-                (By.CSS_SELECTOR, "a.link_chat")))
+            WebDriverWait(driver, 20).until(
+                lambda d: d.find_elements(By.CSS_SELECTOR, "a.link_chat")
+                or self._at_admin_auth(d))
         except Exception as e:
+            if self._at_admin_auth(driver):
+                raise self._admin_auth_error(driver) from e
             # 추가 인증·안내 화면에 막히면 accounts.kakao.com 이 아니라 '로그인됨'으로
             # 보이고, 여기서 빈 메시지의 '시간 초과'로만 끝났다 → 어디에 걸렸는지 남긴다.
             raise RuntimeError(
                 f"채팅 목록이 20초 안에 안 열렸습니다 — 추가 인증/안내 화면일 수 있습니다 "
                 f"(현재 주소: {driver.current_url} · 제목: {driver.title[:40]})") from e
+        if self._at_admin_auth(driver):
+            raise self._admin_auth_error(driver)
         time.sleep(1.5)
 
         out = []
@@ -4373,9 +4403,13 @@ class KakaoTalkChannel(BaseChannel):
             err = classify_error(e)
             print(f"[{self.name}] 카카오 예약 수집 실패(지난 값 유지): {err.detail}")
             keep = getattr(self, "_last_bookings", None) or []
-            self.header_cells["F1"] = (
-                f"⚠️ 카카오 예약 확인 불가({err.kind}) — 예약하기 재로그인/추가인증 필요"
-                + (f" · 지난 {len(keep)}건 표시중" if keep else ""))
+            # 세션 만료(관리자 추가인증·로그인 화면)면 비고를 '로그인 필요' 로 시작한다
+            # → 웹앱 카카오톡 카드에 '⚠️ 로그인 필요' 표식이 뜬다(Index.html).
+            if err.kind == "로그인 필요":
+                note = "⚠️ 로그인 필요 — 카카오 예약 세션 만료(관리자 추가인증). 직접 로그인해 주세요"
+            else:
+                note = f"⚠️ 카카오 예약 확인 불가({err.kind}) — 예약하기 재로그인/추가인증 필요"
+            self.header_cells["F1"] = note + (f" · 지난 {len(keep)}건 표시중" if keep else "")
             out.extend(keep)
         return out
 
@@ -4471,15 +4505,21 @@ return {heads: heads, rows: rows, pend: pend};
                 load_page(driver, self.BOOKING_URL, label=self.name)
             if self._at_login(driver):
                 raise RuntimeError(
-                    "카카오 예약 페이지가 로그인(추가 인증) 화면으로 넘어갔습니다"
-                    f" — 수동 로그인 필요(현재 주소: {driver.current_url[:80]})")
+                    "로그인 필요 — 카카오 예약 페이지가 로그인(추가 인증) 화면으로 넘어갔습니다"
+                    f" (현재 주소: {driver.current_url[:80]})")
         try:            # redirect → /reservation 으로 넘어가 표가 뜰 때까지
-            WebDriverWait(driver, 20).until(EC.presence_of_element_located(
-                (By.CSS_SELECTOR, ".list_status .txt_status, .table_reserve table")))
+            WebDriverWait(driver, 20).until(
+                lambda d: d.find_elements(
+                    By.CSS_SELECTOR, ".list_status .txt_status, .table_reserve table")
+                or self._at_admin_auth(d))
         except Exception:
+            if self._at_admin_auth(driver):
+                raise self._admin_auth_error(driver)
             raise RuntimeError(f"예약 목록이 안 열렸습니다 — 추가 인증/안내 화면일 수 있습니다"
                                f"(현재 주소: {driver.current_url[:80]} · "
                                f"제목: {driver.title[:40]})")
+        if self._at_admin_auth(driver):
+            raise self._admin_auth_error(driver)
         # 표·숫자는 비동기로 채워진다 → 확정대기 숫자만큼 행이 뜰 때까지 잠깐 기다림
         items, pend = [], None
         end = time.monotonic() + 10
@@ -4858,6 +4898,9 @@ class CollectError:
 
 # (판정 키워드, 표시 사유) — 위에서부터 먼저 맞는 규칙을 쓴다
 _ERROR_RULES = [
+    # 사람이 직접 로그인/추가인증해야 하는 경우(카카오 관리자 추가인증 등).
+    # 대시보드 카드에 '로그인 필요' 로 그대로 뜬다 — 다른 로그인 규칙보다 먼저 본다.
+    (("로그인 필요",), "로그인 필요"),
     (("quota exceeded", "rate_limit_exceeded", "resource_exhausted"), "시트 쿼터 초과"),
     # 칸 모양 검사(_check_shapes)에 걸린 경우 — '수집 오류'로 뭉뚱그리면
     # 시트만 보고는 사이트가 바뀐 건지 일시 오류인지 알 수 없다.
