@@ -69,7 +69,7 @@ function TEST_명단() {
   });
 }
 
-// ?view=share → 외부 공유용: 실시간 현황(탭·헤더·폴링·알람)을 빼고 초진기록 · 상담 간격만 보인다.
+// ?view=share → 외부 공유용: 실시간 현황(탭·헤더·폴링·알람)을 빼고 초진기록만 보인다(상담 간격도 뺌).
 // ※ 화면에서 숨기는 것일 뿐 접근 제한은 아니다(같은 웹앱이라 ?view 를 지우면 실시간도 열린다).
 function doGet(e) {
   const share = !!(e && e.parameter && e.parameter.view === "share");

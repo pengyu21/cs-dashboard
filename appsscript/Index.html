@@ -43,7 +43,7 @@
     body.v-log header, body.v-gap header { position: static; box-shadow: none; }
     /* 외부 공유용(?view=share): 실시간 현황 관련은 전부 숨김 */
     body.share .halarm, body.share .hrow-sub, body.share #ts, body.share .chtimes,
-    body.share #viewLive, body.share .vtab[data-view="live"] { display: none !important; }
+    body.share #viewLive, body.share #viewGap, body.share .vtabs { display: none !important; }
     @media (prefers-color-scheme: dark) {
       header.stuck { box-shadow: 0 6px 16px -6px rgba(0,0,0,.6); }
     }
@@ -2136,7 +2136,7 @@
     };
 
     function setView(v) {
-      if (SHARE && v === "live") v = "log";
+      if (SHARE) v = "log";               // 공유 화면은 초진기록만
       document.querySelectorAll(".vtab").forEach(b => {
         const on = b.dataset.view === v;
         b.classList.toggle("on", on);
