@@ -41,6 +41,9 @@
     header.stuck { box-shadow: 0 6px 16px -8px rgba(20,30,45,.28); }
     /* 초진기록 탭에선 헤더를 고정하지 않는다(표·비교를 넓게 보도록) */
     body.v-log header, body.v-gap header { position: static; box-shadow: none; }
+    /* 외부 공유용(?view=share): 실시간 현황 관련은 전부 숨김 */
+    body.share .halarm, body.share .hrow-sub, body.share #ts, body.share .chtimes,
+    body.share #viewLive, body.share .vtab[data-view="live"] { display: none !important; }
     @media (prefers-color-scheme: dark) {
       header.stuck { box-shadow: 0 6px 16px -6px rgba(0,0,0,.6); }
     }
@@ -941,7 +944,7 @@
     }
   </style>
 </head>
-<body>
+<body<?!= share ? ' class="share"' : '' ?>>
   <div class="wrap">
     <header>
       <!-- 왼쪽: 2열 그리드 → 1열(제목/시각) · 2열(미확인·알람 / 수집·상태) -->
@@ -1196,6 +1199,8 @@
   </div>
   <div class="tip" id="tip" hidden></div>
   <script>
+    const SHARE = <?!= share ? "true" : "false" ?>;   // 외부 공유용 화면(?view=share)
+    if (SHARE) document.querySelector(".brand h1").textContent = "초진 통계";
     const CH = {
       "강남언니": "#EC4899", "바비톡": "#8B5CF6", "여신티켓": "#FF4757",
       "네이버지도": "#03C75A",
@@ -2131,6 +2136,7 @@
     };
 
     function setView(v) {
+      if (SHARE && v === "live") v = "log";
       document.querySelectorAll(".vtab").forEach(b => {
         const on = b.dataset.view === v;
         b.classList.toggle("on", on);
@@ -2141,7 +2147,7 @@
       document.getElementById("viewGap").hidden = v !== "gap";
       document.body.classList.toggle("v-log", v === "log");
       document.body.classList.toggle("v-gap", v === "gap");
-      try { localStorage.setItem("csView", v); } catch (e) {}
+      if (!SHARE) try { localStorage.setItem("csView", v); } catch (e) {}
       if (v === "log") { hideTip(); loadLog(); }
       if (v === "gap") { hideTip(); calClose(); loadGap(); }
     }
@@ -2885,6 +2891,10 @@
       if (f && t) gpSetRange(f, t);
     }));
 
+    if (SHARE) {
+      // 공유 화면: 초진기록부터. 실시간 조회·폴링·알람은 아예 돌리지 않는다.
+      setView("log");
+    } else {
     try { const v = localStorage.getItem("csView"); if (v === "log" || v === "gap") setView(v); } catch (e) {}
 
     load();
@@ -2908,6 +2918,7 @@
       }
       startPolling();                                        // 주기 재설정
     });
+    }
   </script>
 </body>
 </html>

@@ -69,9 +69,14 @@ function TEST_명단() {
   });
 }
 
-function doGet() {
-  return HtmlService.createHtmlOutputFromFile("Index")
-    .setTitle("상담 통합 대시보드")
+// ?view=share → 외부 공유용: 실시간 현황(탭·헤더·폴링·알람)을 빼고 초진기록 · 상담 간격만 보인다.
+// ※ 화면에서 숨기는 것일 뿐 접근 제한은 아니다(같은 웹앱이라 ?view 를 지우면 실시간도 열린다).
+function doGet(e) {
+  const share = !!(e && e.parameter && e.parameter.view === "share");
+  const t = HtmlService.createTemplateFromFile("Index");
+  t.share = share;
+  return t.evaluate()
+    .setTitle(share ? "초진 통계" : "상담 통합 대시보드")
     .addMetaTag("viewport", "width=device-width, initial-scale=1");
 }
 
