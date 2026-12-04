@@ -4256,10 +4256,42 @@ return out;
             msg = msg or self._take_alert(driver)
         return False, msg or "완료를 눌렀지만 추가인증이 끝나지 않았습니다(번호 오류 또는 시간 초과)"
 
+    # ── 텔레그램 기록 ─────────────────────────────────────────
+    # 쉬는 동안에도 '잘 됐는지/어디서 막혔는지'를 텔레그램만 보고 알 수 있게
+    # 단계마다 시각을 남기고, 끝(성공·실패·중단)날 때 시간순 기록을 함께 보낸다.
+    def _alog(self, text: str) -> None:
+        line = f"{time.strftime('%H:%M:%S')} {text}"
+        self._auth_log = (getattr(self, "_auth_log", None) or []) + [line]
+        print(f"[{self.name}] 추가인증 · {text}")
+
+    def _alog_text(self) -> str:
+        lines = getattr(self, "_auth_log", None) or []
+        return ("\n\n<b>진행 기록</b>\n<code>" + _esc_html("\n".join(lines[-20:]))
+                + "</code>") if lines else ""
+
+    def _auth_attempts(self) -> str:
+        return f"자동 시도 {self._auth_auto_n}/{self.ADMIN_AUTH_AUTO_MAX}회"
+
     def _resolve_admin_auth(self, driver) -> bool:
         """관리자 추가인증 화면을 휴대폰 자동전달/텔레그램 답장으로 푼다. 풀었으면 True.
+        예상 못 한 오류도 텔레그램에 남기고 False(=기존처럼 '로그인 필요')로 끝낸다."""
+        try:
+            return self._resolve_admin_auth_inner(driver)
+        except Exception as e:
+            self._alog(f"오류: {e.__class__.__name__}: {str(e)[:120]}")
+            try:
+                self._auth_report(driver, "💥 <b>카카오 추가인증 처리 중 오류</b>"
+                                          + self._alog_text())
+            except Exception:
+                send_telegram("💥 <b>카카오 추가인증 처리 중 오류</b>" + self._alog_text())
+            try:
+                driver.switch_to.default_content()
+            except Exception:
+                pass
+            return False
 
-        같은 '막힘' 동안 자동 발송은 ADMIN_AUTH_AUTO_MAX 번까지(간격 AUTO_GAP_MIN).
+    def _resolve_admin_auth_inner(self, driver) -> bool:
+        """같은 '막힘' 동안 자동 발송은 ADMIN_AUTH_AUTO_MAX 번까지(간격 AUTO_GAP_MIN).
         그 뒤로는 텔레그램에서 /kakao 가 와야(이 채널을 도는 매 사이클에 확인) 다시 발송한다."""
         self._auth_hit = True
         if not telegram_enabled():
@@ -4269,65 +4301,91 @@ return out;
             self._auth_since = now                  # 이번 '막힘'이 시작된 시각
             self._auth_auto_n = 0                   # 이번 막힘에서 자동 발송한 횟수
             self._auth_last_send = 0.0
+            self._auth_gave_up = False              # '자동 시도 소진' 알림을 보냈는지
+            self._auth_log = []
             telegram_auth_replies(now)              # 쌓여 있던 옛 메시지는 버린다
+            self._alog("추가인증 화면 감지")
         auto_ok = (self._auth_auto_n < self.ADMIN_AUTH_AUTO_MAX and
                    now - self._auth_last_send >= self.ADMIN_AUTH_AUTO_GAP_MIN * 60)
         if not auto_ok:
             wants = [k for k, _ in telegram_auth_replies(self._auth_since) if k == "resend"]
             if not wants:
                 return False
-            print(f"[{self.name}] 텔레그램 /kakao 요청 → 인증번호 재발송")
+            self._alog("텔레그램 /kakao 요청 받음")
         else:
             self._auth_auto_n += 1
+            self._alog(f"자동 시도 {self._auth_auto_n}/{self.ADMIN_AUTH_AUTO_MAX}회째 시작")
         self._auth_last_send = now
 
         if not self._click_send(driver):
-            self._auth_report(driver, "⚠️ <b>카카오 추가인증</b> — '인증번호 보내기' 버튼을 "
-                                      "찾지 못했습니다. 화면을 확인해 주세요.")
+            self._alog("'인증번호 발송' 버튼 못 찾음")
+            self._auth_report(driver, "⚠️ <b>카카오 추가인증</b> — '인증번호 발송' 버튼을 "
+                                      "찾지 못했습니다. 화면을 확인해 주세요."
+                                      + self._alog_text())
             return False
+        self._alog("'인증번호 발송' 누름")
         wait_min = self.ADMIN_AUTH_WAIT // 60
         send_telegram(
             "🔐 <b>카카오 관리자 추가인증 필요</b>\n"
             "카카오톡으로 인증번호를 보냈습니다. 휴대폰 자동전달이 켜져 있으면 "
             "곧 자동으로 처리됩니다.\n"
             f"안 되면 받은 번호를 <b>이 메시지에 답장</b>으로 보내 주세요 ({wait_min}분 안).\n"
-            "번호를 다시 받으려면 /kakao" + _collector_footer())
-        print(f"[{self.name}] 추가인증 번호 발송 → 휴대폰 자동전달/텔레그램 답장 대기"
-              f"(최대 {wait_min}분)")
+            f"번호를 다시 받으려면 /kakao · {self._auth_attempts()}" + _collector_footer())
 
         since = time.time() - 5
-        end = time.monotonic() + self.ADMIN_AUTH_WAIT
+        sent_at = time.monotonic()
+        end = sent_at + self.ADMIN_AUTH_WAIT
         while time.monotonic() < end:
             left = max(1, min(8, int(end - time.monotonic())))
-            got = telegram_auth_replies(since, wait=left)
+            got = [(k, v, "텔레그램") for k, v in telegram_auth_replies(since, wait=left)]
             relay = kakao_relay_code(since)         # 휴대폰 자동전달(웹앱 → 시트)
             if relay:
-                print(f"[{self.name}] 휴대폰 자동전달로 인증번호 수신")
-                got = [("code", relay)] + got
-            for kind, val in got:
+                got = [("code", relay, "휴대폰 자동전달")] + got
+            for kind, val, src in got:
                 if kind == "resend":
+                    self._alog("텔레그램 /kakao 요청 받음")
                     if self._click_send(driver):
+                        self._alog("'인증번호 발송' 다시 누름")
                         send_telegram("📨 인증번호를 다시 보냈습니다. 새 번호를 답장해 주세요.")
-                        end = time.monotonic() + self.ADMIN_AUTH_WAIT
+                        sent_at = time.monotonic()
+                        end = sent_at + self.ADMIN_AUTH_WAIT
+                    else:
+                        self._alog("재발송 버튼 못 찾음")
                     continue
+                took = int(time.monotonic() - sent_at)
+                self._alog(f"번호 수신({src}, 발송 {took}초 뒤) → 입력")
                 ok, why = self._enter_code(driver, val)
-                if ok:
-                    send_telegram("✅ <b>카카오 추가인증 완료</b> — 수집을 계속합니다.")
-                    print(f"[{self.name}] 추가인증 완료(텔레그램)")
+                if ok or not self._at_admin_auth(driver):
+                    self._alog("완료 → 확인 팝업 → 인증 끝")
+                    spent = int(time.time() - self._auth_since)
+                    send_telegram(f"✅ <b>카카오 추가인증 완료</b> ({src} · 감지부터 "
+                                  f"{spent // 60}분 {spent % 60}초) — 수집을 계속합니다."
+                                  + self._alog_text() + _collector_footer())
                     self._auth_since = 0
                     return True
-                if not self._at_admin_auth(driver):
-                    return True                     # 사유 글은 남았지만 화면은 넘어감
+                self._alog(f"인증 실패: {why}")
                 self._auth_report(driver, f"❌ <b>인증 실패</b> — {_esc_html(why)}\n"
-                                          "번호를 다시 답장하거나 /kakao 로 재발송해 주세요.")
+                                          "번호를 다시 답장하거나 /kakao 로 재발송해 주세요."
+                                          + self._alog_text())
             if not self._at_admin_auth(driver):     # 누군가 그 PC 에서 직접 풀었음
-                send_telegram("✅ 카카오 추가인증이 처리되었습니다.")
+                self._alog("화면이 넘어감(직접 인증된 것으로 보임)")
+                send_telegram("✅ 카카오 추가인증이 처리되었습니다." + self._alog_text())
                 self._auth_since = 0
                 return True
-        more = (f"{self.ADMIN_AUTH_AUTO_GAP_MIN}분 뒤 자동으로 다시 시도합니다. "
-                if self._auth_auto_n < self.ADMIN_AUTH_AUTO_MAX else "")
-        send_telegram(f"⏰ {wait_min}분 동안 인증번호가 안 와서 카카오 인증을 멈췄습니다.\n"
-                      f"{more}바로 하려면 /kakao 를 보내 주세요 (2~3분 안에 인증번호가 갑니다).")
+        self._alog(f"{wait_min}분 동안 번호가 안 옴 → 대기 중단")
+        if self._auth_auto_n < self.ADMIN_AUTH_AUTO_MAX:
+            nxt = time.strftime("%H:%M", time.localtime(
+                self._auth_last_send + self.ADMIN_AUTH_AUTO_GAP_MIN * 60))
+            send_telegram(f"⏰ {wait_min}분 동안 인증번호가 안 와서 카카오 인증을 멈췄습니다.\n"
+                          f"{nxt}쯤 자동으로 다시 시도합니다 ({self._auth_attempts()}). "
+                          "바로 하려면 /kakao" + self._alog_text())
+        elif not self._auth_gave_up:
+            self._auth_gave_up = True
+            send_telegram(f"🛑 <b>카카오 추가인증 자동 시도 {self.ADMIN_AUTH_AUTO_MAX}회 모두 실패</b>\n"
+                          "더 이상 자동으로 시도하지 않습니다. 휴대폰 매크로(전원·인터넷·"
+                          "매크로드로이드 켜짐)를 확인한 뒤 /kakao 를 보내 주세요.\n"
+                          "그 전까지 카카오톡·카카오 예약 수집은 멈춰 있습니다."
+                          + self._alog_text() + _collector_footer())
         return False
 
     def is_logged_in(self, driver) -> bool:
@@ -4659,6 +4717,11 @@ return out;
             # 이번 사이클에 추가인증을 한 번도 안 만났으면 '막힘' 상태 해제
             # → 다음에 또 막히면 다시 자동 발송부터 시작
             if not self._auth_hit:
+                if getattr(self, "_auth_since", 0):
+                    # 막혀 있다가 이번엔 추가인증 화면이 안 나옴 = 누군가 직접 풀었음
+                    self._alog("추가인증 화면이 사라짐(직접 처리된 것으로 보임)")
+                    send_telegram("✅ 카카오 추가인증 화면이 사라져 수집이 정상으로 "
+                                  "돌아왔습니다." + self._alog_text())
                 self._auth_since = 0
 
     def _scrape_chats(self, driver) -> List[dict]:
