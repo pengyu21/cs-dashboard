@@ -1,10 +1,10 @@
 {
-  "version": "1.0.46",
-  "notes": "카카오 관리자 추가인증: 휴대폰 자동전달·텔레그램 답장으로 원격 인증",
+  "version": "1.0.47",
+  "notes": "카카오 추가인증: 완료 버튼 대기·완료 팝업 확인·재발송 시 새로고침",
   "files": [
     {
       "name": "total.py",
-      "sha256": "2eb4b5addc0e3a781e0a850ee6dd68caf0bdba15927789ab79f3583628d3ed31"
+      "sha256": "27ad62d20d39044cac64330b9a93f1926742cf09e87b7a65c04b137694271563"
     },
     {
       "name": "runner.py",

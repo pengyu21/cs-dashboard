@@ -4167,8 +4167,33 @@ return out;
         except Exception:
             pass
 
+    # 실제 화면(2026-12 확인):
+    #   ① '인증번호 발송' 버튼 → ② '인증번호 6자리' 입력칸(제한시간 표시)
+    #   → ③ 번호를 넣으면 카카오가 확인(✔)한 뒤 '완료' 버튼이 켜짐
+    #   → ④ 페이지 안 팝업 '관리자 추가인증이 완료되었습니다.' + '확인' 버튼
+    #   ④ 팝업 뒤에도 제목 '관리자 추가인증' 이 그대로 보이므로, 팝업 문구로 성공을 판단한다.
+    AUTH_DONE_TEXT = "추가인증이완료"
+
+    def _body_text(self, driver) -> str:
+        try:
+            driver.switch_to.default_content()
+            return (driver.execute_script(
+                "return document.body ? document.body.innerText : '';") or "").replace(" ", "")
+        except Exception:
+            return ""
+
     def _click_send(self, driver) -> bool:
+        """'인증번호 발송' 누르기. 이미 눌러서 버튼이 사라진 상태(입력 단계·시간 초과)면
+        새로고침해 첫 화면으로 되돌린 뒤 한 번 더 찾는다."""
         btn = self._in_any_frame(driver, self._find_send_btn)
+        if not btn:
+            driver.switch_to.default_content()
+            try:
+                driver.refresh()
+                time.sleep(4.0)
+            except Exception:
+                return False
+            btn = self._in_any_frame(driver, self._find_send_btn)
         if not btn:
             driver.switch_to.default_content()
             return False
@@ -4178,36 +4203,58 @@ return out;
         driver.switch_to.default_content()
         return ok
 
+    def _click_text_btn(self, driver, word: str) -> bool:
+        """글자가 정확히 word 인 보이는(켜진) 버튼 클릭."""
+        for el, t, dis, *_ in self._visible(driver, self._BTN_SEL):
+            if t == word and not dis:
+                return self._safe_click(driver, el)
+        return False
+
     def _enter_code(self, driver, code: str) -> tuple:
-        """번호 입력 → 확인. (성공여부, 사유)"""
+        """번호 입력 → 완료 → 완료 팝업 '확인'. (성공여부, 사유)"""
         from selenium.webdriver.common.keys import Keys
         inp = self._in_any_frame(driver, self._find_code_input)
         if not inp:
             driver.switch_to.default_content()
             return False, "인증번호 입력칸을 찾지 못했습니다"
         try:
-            inp.clear()
+            # 리액트 입력칸이라 clear() 만으로는 값이 안 지워질 수 있다 → 전체선택 후 지움
+            inp.send_keys(Keys.CONTROL, "a")
+            inp.send_keys(Keys.DELETE)
             inp.send_keys(code)
         except Exception as e:
             driver.switch_to.default_content()
             return False, f"번호 입력 실패: {e}"
-        time.sleep(0.5)
-        ok_btn = self._find_ok_btn(driver)          # 입력칸과 같은 프레임에서 찾는다
+        # 카카오가 번호를 확인(✔)해야 '완료'가 켜진다 → 켜질 때까지 잠깐 기다림
+        ok_btn = None
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            ok_btn = self._find_ok_btn(driver)      # 입력칸과 같은 프레임에서 찾는다
+            if ok_btn:
+                break
+            time.sleep(0.5)
         if not (ok_btn and self._safe_click(driver, ok_btn)):
             try:
                 inp.send_keys(Keys.ENTER)
             except Exception:
                 pass
-        time.sleep(2.0)
+        time.sleep(1.5)
         msg = self._take_alert(driver)
         driver.switch_to.default_content()
         end = time.monotonic() + 15
         while time.monotonic() < end:
+            if self.AUTH_DONE_TEXT in self._body_text(driver):
+                # ④ 완료 팝업 → '확인' 을 눌러 닫는다(못 눌러도 인증 자체는 끝난 상태)
+                if not self._click_text_btn(driver, "확인"):
+                    self._in_any_frame(driver, lambda d: self._click_text_btn(d, "확인"))
+                    driver.switch_to.default_content()
+                time.sleep(2.0)
+                return True, ""
             if not self._at_admin_auth(driver):
                 return True, ""
             time.sleep(1.0)
             msg = msg or self._take_alert(driver)
-        return False, msg or "확인을 눌렀지만 추가인증 화면이 그대로입니다"
+        return False, msg or "완료를 눌렀지만 추가인증이 끝나지 않았습니다(번호 오류 또는 시간 초과)"
 
     def _resolve_admin_auth(self, driver) -> bool:
         """관리자 추가인증 화면을 휴대폰 자동전달/텔레그램 답장으로 푼다. 풀었으면 True.
