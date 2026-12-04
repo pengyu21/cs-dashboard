@@ -3974,6 +3974,11 @@ class OnlineBookingChannel(ByulstarBase):
         return []
 
 
+class AdminAuthRequired(RuntimeError):
+    """카카오비즈니스 '관리자 추가인증'(인증번호) 화면에 막힘.
+    메시지는 '로그인 필요 — ' 로 시작해 classify_error 가 그대로 '로그인 필요'로 분류한다."""
+
+
 @register
 class KakaoTalkChannel(BaseChannel):
     key, name, color = "kakaotalk", "카카오톡", "#F5C400"
@@ -3987,8 +3992,22 @@ class KakaoTalkChannel(BaseChannel):
     # 자동 로그인이 안 되면 카드에 '로그인 필요' 로 띄운다.
     LOGIN_FAIL_PREFIX = "로그인 필요 — "
     # '카카오비즈니스 관리자 추가인증'(휴대폰 인증번호) 화면 문구.
-    # 인증번호 발송은 자동으로 누르지 않는다(사람이 직접 처리).
+    # 수집 PC 앞에 사람이 없어도 풀 수 있게 '텔레그램 원격 인증'을 쓴다
+    # (_resolve_admin_auth):
+    #   1) 이 화면을 처음 만나면 '인증번호 보내기'를 자동으로 누르고 텔레그램에 알림
+    #   2) 번호는 둘 중 먼저 오는 것으로 입력한다
+    #      · 휴대폰 자동전달: 매크로드로이드가 카톡 알림 → 웹앱 → 시트 '카카오인증' A1
+    #      · 텔레그램: 사람이 알림에 '답장'으로 번호를 보냄
+    #   3) ADMIN_AUTH_WAIT 안에 안 오면 포기 → ADMIN_AUTH_AUTO_GAP_MIN 뒤 자동 재시도
+    #      (최대 ADMIN_AUTH_AUTO_MAX 번), 그 뒤로는 텔레그램 /kakao 가 와야 다시 발송
     ADMIN_AUTH_TEXT = "관리자 추가인증"
+    ADMIN_AUTH_WAIT = 300           # 번호 답장을 기다리는 최대 시간(초). 이동안 다른 채널 수집은 멈춘다
+    # 휴대폰 자동전달이 있으면 사람 없이도 풀리므로 몇 번은 저절로 다시 시도한다.
+    # 그래도 안 풀리면 멈추고 /kakao 를 기다린다(밤새 인증번호가 쌓이지 않게).
+    ADMIN_AUTH_AUTO_MAX = 3         # 한 번 막힌 동안 자동 발송 최대 횟수
+    ADMIN_AUTH_AUTO_GAP_MIN = 20    # 자동 발송 사이 최소 간격(분)
+    _AUTH_SEND_WORDS = ("보내기", "받기", "요청", "발송", "전송")
+    _AUTH_OK_WORDS = ("확인", "인증하기", "인증완료", "완료", "다음", "인증")
     # 세션 만료 시 뜨는 '로그인할 카카오계정 선택'(간편로그인) 목록의 계정 항목
     ACCOUNT_PICK_SEL = "ul.list_easy a.wrap_profile"
     ACCOUNT_PICK_RETRY = 6  # 계정 클릭이 씹힐 때 재클릭 횟수(내 계정 클릭이라 위험 없음)
@@ -4034,10 +4053,235 @@ class KakaoTalkChannel(BaseChannel):
         return self.ADMIN_AUTH_TEXT.replace(" ", "") in body.replace(" ", "")
 
     def _admin_auth_error(self, driver) -> RuntimeError:
-        return RuntimeError(
-            "로그인 필요 — 카카오비즈니스 관리자 추가인증(휴대폰 인증번호) 화면입니다. "
-            "그 PC 브라우저에서 직접 인증해 주세요"
-            f" (현재 주소: {driver.current_url[:80]})")
+        how = ("텔레그램에 /kakao 를 보내면 인증번호를 다시 요청합니다"
+               if telegram_enabled() else "그 PC 브라우저에서 직접 인증해 주세요")
+        return AdminAuthRequired(
+            "로그인 필요 — 카카오비즈니스 관리자 추가인증(인증번호) 화면입니다. "
+            f"{how} (현재 주소: {driver.current_url[:80]})")
+
+    # ── 관리자 추가인증 원격 처리(텔레그램) ─────────────────────────
+    # 화면 구조를 미리 알 수 없어 '보이는 버튼·입력칸의 글자'로 찾는다.
+    # 못 찾으면 화면 캡처와 버튼 목록을 텔레그램으로 보내 사람이 바로 보게 한다.
+    _VISIBLE_JS = r"""
+var sel = arguments[0], out = [];
+document.querySelectorAll(sel).forEach(function(e){
+  var r = e.getBoundingClientRect();
+  if (r.width < 1 || r.height < 1) return;
+  var st = getComputedStyle(e);
+  if (st.visibility === 'hidden' || st.display === 'none') return;
+  var t = (e.innerText || e.value || '').replace(/\s+/g, '');
+  var hint = [e.placeholder, e.name, e.id, e.getAttribute('aria-label'),
+              e.getAttribute('title')].join(' ').toLowerCase();
+  out.push([e, t, !!e.disabled || e.getAttribute('aria-disabled') === 'true',
+            (e.type || '').toLowerCase(), hint, !!e.readOnly]);
+});
+return out;
+"""
+    _BTN_SEL = "button,a,[role=button],input[type=button],input[type=submit],label"
+
+    def _visible(self, driver, sel: str) -> list:
+        try:
+            return driver.execute_script(self._VISIBLE_JS, sel) or []
+        except Exception:
+            return []
+
+    def _in_any_frame(self, driver, finder):
+        """본문 → iframe 순서로 finder(driver) 를 돌려 처음 찾은 결과를 준다.
+        찾은 iframe 에 들어가 있는 상태로 돌아온다(호출한 쪽이 default_content 로 복귀)."""
+        from selenium.webdriver.common.by import By
+        driver.switch_to.default_content()
+        hit = finder(driver)
+        if hit:
+            return hit
+        for fr in driver.find_elements(By.TAG_NAME, "iframe"):
+            try:
+                driver.switch_to.default_content()
+                driver.switch_to.frame(fr)
+                hit = finder(driver)
+                if hit:
+                    return hit
+            except Exception:
+                continue
+        driver.switch_to.default_content()
+        return None
+
+    def _find_send_btn(self, driver):
+        best, score = None, -1
+        for el, t, dis, *_ in self._visible(driver, self._BTN_SEL):
+            if dis or not ("인증" in t or "번호" in t or "카카오톡" in t):
+                continue
+            if not any(w in t for w in self._AUTH_SEND_WORDS):
+                continue
+            s = 2 if "카카오톡" in t or "톡" in t else 1
+            if s > score:
+                best, score = el, s
+        return best
+
+    def _find_code_input(self, driver):
+        cands = [r for r in self._visible(driver, "input")
+                 if r[3] in ("", "text", "tel", "number", "password")
+                 and not r[2] and not r[5]]
+        for r in cands:
+            if any(k in r[4] for k in ("인증", "code", "auth", "번호", "otp")):
+                return r[0]
+        return cands[0][0] if len(cands) == 1 else None
+
+    def _find_ok_btn(self, driver):
+        rows = [r for r in self._visible(driver, self._BTN_SEL) if not r[2]]
+        for w in self._AUTH_OK_WORDS:               # 정확히 같은 글자 우선
+            for el, t, *_ in rows:
+                if t == w:
+                    return el
+        for el, t, *_ in rows:                      # '확인' 이 들어간 버튼(발송 버튼 제외)
+            if "확인" in t and not any(w in t for w in self._AUTH_SEND_WORDS):
+                return el
+        return None
+
+    @staticmethod
+    def _take_alert(driver) -> str:
+        """브라우저 알림창이 떠 있으면 글자를 읽고 닫는다."""
+        try:
+            a = driver.switch_to.alert
+            txt = a.text or ""
+            a.accept()
+            return txt
+        except Exception:
+            return ""
+
+    def _auth_debug(self, driver) -> str:
+        """텔레그램 보고용: 지금 화면에 보이는 버튼/입력칸 글자 요약."""
+        try:
+            driver.switch_to.default_content()
+            btns = [t for _, t, *_ in self._visible(driver, self._BTN_SEL) if t][:15]
+            ins = [h.strip() for *_, h, _ in self._visible(driver, "input")][:5]
+            return f"버튼: {', '.join(btns) or '-'}\n입력칸: {', '.join(ins) or '-'}"
+        except Exception as e:
+            return f"(화면 읽기 실패: {e})"
+
+    def _auth_report(self, driver, title: str) -> None:
+        """실패 보고: 글 + 화면 캡처."""
+        body = f"{title}\n<code>{_esc_html(self._auth_debug(driver))}</code>"
+        send_telegram(body)
+        try:
+            send_telegram_photo(driver.get_screenshot_as_png(), "카카오 추가인증 화면")
+        except Exception:
+            pass
+
+    def _click_send(self, driver) -> bool:
+        btn = self._in_any_frame(driver, self._find_send_btn)
+        if not btn:
+            driver.switch_to.default_content()
+            return False
+        ok = self._safe_click(driver, btn)
+        time.sleep(2.0)
+        self._take_alert(driver)                    # '발송되었습니다' 류 알림창
+        driver.switch_to.default_content()
+        return ok
+
+    def _enter_code(self, driver, code: str) -> tuple:
+        """번호 입력 → 확인. (성공여부, 사유)"""
+        from selenium.webdriver.common.keys import Keys
+        inp = self._in_any_frame(driver, self._find_code_input)
+        if not inp:
+            driver.switch_to.default_content()
+            return False, "인증번호 입력칸을 찾지 못했습니다"
+        try:
+            inp.clear()
+            inp.send_keys(code)
+        except Exception as e:
+            driver.switch_to.default_content()
+            return False, f"번호 입력 실패: {e}"
+        time.sleep(0.5)
+        ok_btn = self._find_ok_btn(driver)          # 입력칸과 같은 프레임에서 찾는다
+        if not (ok_btn and self._safe_click(driver, ok_btn)):
+            try:
+                inp.send_keys(Keys.ENTER)
+            except Exception:
+                pass
+        time.sleep(2.0)
+        msg = self._take_alert(driver)
+        driver.switch_to.default_content()
+        end = time.monotonic() + 15
+        while time.monotonic() < end:
+            if not self._at_admin_auth(driver):
+                return True, ""
+            time.sleep(1.0)
+            msg = msg or self._take_alert(driver)
+        return False, msg or "확인을 눌렀지만 추가인증 화면이 그대로입니다"
+
+    def _resolve_admin_auth(self, driver) -> bool:
+        """관리자 추가인증 화면을 휴대폰 자동전달/텔레그램 답장으로 푼다. 풀었으면 True.
+
+        같은 '막힘' 동안 자동 발송은 ADMIN_AUTH_AUTO_MAX 번까지(간격 AUTO_GAP_MIN).
+        그 뒤로는 텔레그램에서 /kakao 가 와야(이 채널을 도는 매 사이클에 확인) 다시 발송한다."""
+        self._auth_hit = True
+        if not telegram_enabled():
+            return False
+        now = time.time()
+        if not getattr(self, "_auth_since", 0):
+            self._auth_since = now                  # 이번 '막힘'이 시작된 시각
+            self._auth_auto_n = 0                   # 이번 막힘에서 자동 발송한 횟수
+            self._auth_last_send = 0.0
+            telegram_auth_replies(now)              # 쌓여 있던 옛 메시지는 버린다
+        auto_ok = (self._auth_auto_n < self.ADMIN_AUTH_AUTO_MAX and
+                   now - self._auth_last_send >= self.ADMIN_AUTH_AUTO_GAP_MIN * 60)
+        if not auto_ok:
+            wants = [k for k, _ in telegram_auth_replies(self._auth_since) if k == "resend"]
+            if not wants:
+                return False
+            print(f"[{self.name}] 텔레그램 /kakao 요청 → 인증번호 재발송")
+        else:
+            self._auth_auto_n += 1
+        self._auth_last_send = now
+
+        if not self._click_send(driver):
+            self._auth_report(driver, "⚠️ <b>카카오 추가인증</b> — '인증번호 보내기' 버튼을 "
+                                      "찾지 못했습니다. 화면을 확인해 주세요.")
+            return False
+        wait_min = self.ADMIN_AUTH_WAIT // 60
+        send_telegram(
+            "🔐 <b>카카오 관리자 추가인증 필요</b>\n"
+            "카카오톡으로 인증번호를 보냈습니다. 휴대폰 자동전달이 켜져 있으면 "
+            "곧 자동으로 처리됩니다.\n"
+            f"안 되면 받은 번호를 <b>이 메시지에 답장</b>으로 보내 주세요 ({wait_min}분 안).\n"
+            "번호를 다시 받으려면 /kakao" + _collector_footer())
+        print(f"[{self.name}] 추가인증 번호 발송 → 휴대폰 자동전달/텔레그램 답장 대기"
+              f"(최대 {wait_min}분)")
+
+        since = time.time() - 5
+        end = time.monotonic() + self.ADMIN_AUTH_WAIT
+        while time.monotonic() < end:
+            left = max(1, min(8, int(end - time.monotonic())))
+            got = telegram_auth_replies(since, wait=left)
+            relay = kakao_relay_code(since)         # 휴대폰 자동전달(웹앱 → 시트)
+            if relay:
+                print(f"[{self.name}] 휴대폰 자동전달로 인증번호 수신")
+                got = [("code", relay)] + got
+            for kind, val in got:
+                if kind == "resend":
+                    if self._click_send(driver):
+                        send_telegram("📨 인증번호를 다시 보냈습니다. 새 번호를 답장해 주세요.")
+                        end = time.monotonic() + self.ADMIN_AUTH_WAIT
+                    continue
+                ok, why = self._enter_code(driver, val)
+                if ok:
+                    send_telegram("✅ <b>카카오 추가인증 완료</b> — 수집을 계속합니다.")
+                    print(f"[{self.name}] 추가인증 완료(텔레그램)")
+                    self._auth_since = 0
+                    return True
+                if not self._at_admin_auth(driver):
+                    return True                     # 사유 글은 남았지만 화면은 넘어감
+                self._auth_report(driver, f"❌ <b>인증 실패</b> — {_esc_html(why)}\n"
+                                          "번호를 다시 답장하거나 /kakao 로 재발송해 주세요.")
+            if not self._at_admin_auth(driver):     # 누군가 그 PC 에서 직접 풀었음
+                send_telegram("✅ 카카오 추가인증이 처리되었습니다.")
+                self._auth_since = 0
+                return True
+        more = (f"{self.ADMIN_AUTH_AUTO_GAP_MIN}분 뒤 자동으로 다시 시도합니다. "
+                if self._auth_auto_n < self.ADMIN_AUTH_AUTO_MAX else "")
+        send_telegram(f"⏰ {wait_min}분 동안 인증번호가 안 와서 카카오 인증을 멈췄습니다.\n"
+                      f"{more}바로 하려면 /kakao 를 보내 주세요 (2~3분 안에 인증번호가 갑니다).")
+        return False
 
     def is_logged_in(self, driver) -> bool:
         """URL 이 로그인 화면이 아니고, 로그인 폼·계정 선택 목록도 화면에 없어야 로그인 상태.
@@ -4354,6 +4598,23 @@ class KakaoTalkChannel(BaseChannel):
         return int(digits) if digits else 0
 
     def scrape(self, driver) -> List[dict]:
+        """추가인증에 막히면 텔레그램으로 풀고 한 번 더 읽는다."""
+        self._auth_hit = False
+        try:
+            try:
+                return self._scrape_chats(driver)
+            except AdminAuthRequired:
+                if not self._resolve_admin_auth(driver):
+                    raise
+                load_page(driver, self.LIST_URL, label=self.name)
+                return self._scrape_chats(driver)
+        finally:
+            # 이번 사이클에 추가인증을 한 번도 안 만났으면 '막힘' 상태 해제
+            # → 다음에 또 막히면 다시 자동 발송부터 시작
+            if not self._auth_hit:
+                self._auth_since = 0
+
+    def _scrape_chats(self, driver) -> List[dict]:
         """채팅 목록에서 안 읽은(num_round>=1) 채팅만 추출. 실패 시 예외(시트 보호)."""
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support import expected_conditions as EC
@@ -4406,7 +4667,9 @@ class KakaoTalkChannel(BaseChannel):
             # 세션 만료(관리자 추가인증·로그인 화면)면 비고를 '로그인 필요' 로 시작한다
             # → 웹앱 카카오톡 카드에 '⚠️ 로그인 필요' 표식이 뜬다(Index.html).
             if err.kind == "로그인 필요":
-                note = "⚠️ 로그인 필요 — 카카오 예약 세션 만료(관리자 추가인증). 직접 로그인해 주세요"
+                note = ("⚠️ 로그인 필요 — 카카오 예약 세션 만료(관리자 추가인증). "
+                        + ("텔레그램에 /kakao 를 보내면 인증번호를 다시 요청합니다"
+                           if telegram_enabled() else "직접 로그인해 주세요"))
             else:
                 note = f"⚠️ 카카오 예약 확인 불가({err.kind}) — 예약하기 재로그인/추가인증 필요"
             self.header_cells["F1"] = note + (f" · 지난 {len(keep)}건 표시중" if keep else "")
@@ -4486,6 +4749,15 @@ return {heads: heads, rows: rows, pend: pend};
         return False
 
     def scrape_bookings(self, driver) -> List[dict]:
+        """추가인증에 막히면 텔레그램으로 풀고 한 번 더 읽는다."""
+        try:
+            return self._scrape_bookings_once(driver)
+        except AdminAuthRequired:
+            if not self._resolve_admin_auth(driver):
+                raise
+            return self._scrape_bookings_once(driver)
+
+    def _scrape_bookings_once(self, driver) -> List[dict]:
         """카카오 예약 목록에서 예약상태 '예약신청'(=확정대기)인 건만 반환."""
         from selenium.webdriver.common.by import By
         from selenium.webdriver.support import expected_conditions as EC
@@ -5179,6 +5451,102 @@ def send_telegram(text: str) -> bool:
     except Exception as e:
         print(f"[텔레그램] 전송 오류: {e}")
         return False
+
+
+def send_telegram_photo(png: bytes, caption: str = "") -> bool:
+    """화면 캡처 전송(카카오 추가인증 실패 보고용). 실패해도 예외를 삼킨다."""
+    if not telegram_enabled():
+        return False
+    import requests
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendPhoto"
+    try:
+        r = requests.post(url, timeout=20,
+                          data={"chat_id": TELEGRAM_CHAT_ID, "caption": caption},
+                          files={"photo": ("screen.png", png, "image/png")})
+        return r.status_code == 200
+    except Exception as e:
+        print(f"[텔레그램] 사진 전송 오류: {e}")
+        return False
+
+
+# ── 텔레그램 → 수집기 (카카오 추가인증 번호 받기) ─────────────────
+# 봇은 그룹에서 '봇 메시지에 단 답장'과 '/명령'만 받는다(개인정보 모드).
+# 그래서 인증번호는 '알림에 답장' 또는 '/code 123456' 으로 받는다.
+# 이 봇의 getUpdates 를 쓰는 곳은 여기뿐이다(웹훅 없음).
+_TG_OFFSET = 0
+
+
+def telegram_auth_replies(since: float, wait: int = 0) -> list:
+    """since(유닉스 시각) 이후 알림방에 온 메시지 중 인증 관련만 →
+    [('code', '123456') | ('resend', '')]. wait 초 동안 새 메시지를 기다린다."""
+    global _TG_OFFSET
+    if not telegram_enabled():
+        return []
+    import requests
+    try:
+        r = requests.get(f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates",
+                         timeout=wait + 10,
+                         params={"offset": _TG_OFFSET, "timeout": wait,
+                                 "allowed_updates": json.dumps(["message"])})
+        ups = r.json().get("result", []) if r.status_code == 200 else []
+    except Exception as e:
+        print(f"[텔레그램] 답장 확인 오류: {e}")
+        if wait:
+            time.sleep(min(wait, 5))            # 네트워크 오류 때 헛돌지 않게
+        return []
+    out = []
+    for u in ups:
+        _TG_OFFSET = max(_TG_OFFSET, u.get("update_id", 0) + 1)
+        m = u.get("message") or {}
+        if str((m.get("chat") or {}).get("id")) != str(TELEGRAM_CHAT_ID).strip():
+            continue                            # 알림방 밖의 메시지는 무시
+        if m.get("date", 0) < since:
+            continue
+        text = (m.get("text") or "").strip()
+        cmd = re.match(r"^/(\w+)(?:@\w+)?\s*(.*)$", text, re.S)
+        digits = re.sub(r"[\s-]", "", cmd.group(2) if cmd else text)
+        if cmd and cmd.group(1).lower() not in ("kakao", "code"):
+            continue
+        if re.fullmatch(r"\d{4,8}", digits):
+            if cmd or (m.get("reply_to_message") or {}).get("from", {}).get("is_bot") \
+                    or text.replace(" ", "").replace("-", "").isdigit():
+                out.append(("code", digits))
+        elif cmd and cmd.group(1).lower() == "kakao" and not cmd.group(2).strip():
+            out.append(("resend", ""))
+    return out
+
+
+KAKAO_RELAY_TAB = "카카오인증"     # appsscript/카카오인증.js 의 KAKAO_RELAY_TAB 과 같아야 함
+_RELAY_WS = None
+
+
+def kakao_relay_code(since: float) -> str:
+    """휴대폰 자동전달(웹앱 중계)이 시트에 적어둔 인증번호. since 이후 것만, 읽으면 지운다.
+    탭이 없거나(아직 한 번도 안 옴) 오류면 빈 문자열."""
+    global _RELAY_WS
+    try:
+        if _RELAY_WS is None:
+            import gspread
+            gc = gspread.service_account(filename=str(SERVICE_ACCOUNT_FILE))
+            _RELAY_WS = gc.open_by_url(GSHEET_URL).worksheet(KAKAO_RELAY_TAB)
+        row = (_RELAY_WS.get("A1:B1") or [[]])[0]
+    except Exception as e:
+        if "WorksheetNotFound" not in e.__class__.__name__:
+            print(f"[카카오 중계] 시트 읽기 오류: {e.__class__.__name__}: {str(e)[:100]}")
+            _RELAY_WS = None                    # 다음에 다시 연결
+        return ""
+    code = re.sub(r"\D", "", str(row[0])) if row else ""
+    try:
+        at = float(row[1]) if len(row) > 1 else 0
+    except ValueError:
+        at = 0
+    if not code or at < since:
+        return ""
+    try:
+        _RELAY_WS.batch_clear(["A1"])           # 같은 번호를 두 번 쓰지 않게
+    except Exception:
+        pass
+    return code
 
 
 def _load_notify_state() -> dict:
