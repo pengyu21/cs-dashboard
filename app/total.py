@@ -4182,10 +4182,78 @@ return out;
         except Exception:
             return ""
 
-    def _click_send(self, driver) -> bool:
-        """'인증번호 발송' 누르기. 이미 눌러서 버튼이 사라진 상태(입력 단계·시간 초과)면
-        새로고침해 첫 화면으로 되돌린 뒤 한 번 더 찾는다."""
+    # 카카오 예약/내 채팅 쪽은 바로 발송 화면이 아니라 안내 화면이 먼저 뜬다(2026-12 확인):
+    #   '관리자 추가인증을 해주세요.' + 노란 [관리자 추가인증] · [인증 설정 변경]
+    #   → [관리자 추가인증] 을 눌러야 '인증번호 전송' 화면이 나온다.
+    #   ⚠️ [인증 설정 변경] 은 추가인증을 OFF 로 바꾸는 버튼 — 절대 누르지 않는다.
+    AUTH_ENTRY_TEXT = "관리자추가인증"
+
+    def _find_entry_btn(self, driver):
+        for el, t, dis, *_ in self._visible(driver, self._BTN_SEL):
+            if not dis and t == self.AUTH_ENTRY_TEXT:
+                return el
+        return None
+
+    def _open_auth_entry(self, driver) -> bool:
+        """안내 화면의 [관리자 추가인증] 을 눌러 발송 화면으로 넘어간다(눌렀으면 True).
+        새 창(팝업)으로 열리면 그 창으로 옮겨 간다 — 끝나면 _auth_back_main 으로 복귀."""
+        if not getattr(self, "_auth_main", None):
+            self._auth_main = driver.current_window_handle
+        before = set(driver.window_handles)
+        btn = self._in_any_frame(driver, self._find_entry_btn)
+        if not (btn and self._safe_click(driver, btn)):
+            driver.switch_to.default_content()
+            return False
+        self._alog("안내 화면 → [관리자 추가인증] 누름")
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            time.sleep(1.0)
+            new = [h for h in driver.window_handles if h not in before]
+            if new:
+                self._auth_popup = new[-1]
+                driver.switch_to.window(new[-1])
+                self._alog("인증 창(새 창)으로 이동")
+                time.sleep(2.0)
+                break
+            driver.switch_to.default_content()
+            if self._in_any_frame(driver, self._find_send_btn):
+                break
+        driver.switch_to.default_content()
+        return True
+
+    def _auth_back_main(self, driver) -> None:
+        """인증용 새 창을 열었으면 닫고(아직 열려 있으면) 원래 창으로 돌아간다.
+        ⚠️ 다른 채널 탭이 같은 브라우저에 있으므로 우리가 연 팝업 하나만 닫는다."""
+        main = getattr(self, "_auth_main", None)
+        popup = getattr(self, "_auth_popup", None)
+        self._auth_main = self._auth_popup = None
+        if not main:
+            return
+        try:
+            handles = driver.window_handles
+            if popup and popup in handles and popup != main:
+                driver.switch_to.window(popup)
+                driver.close()
+            if main in handles:
+                driver.switch_to.window(main)
+        except Exception:
+            try:
+                driver.switch_to.window(main)
+            except Exception:
+                pass
+
+    def _find_send_or_entry(self, driver):
+        """발송 버튼을 찾고, 없으면 안내 화면의 [관리자 추가인증] 을 먼저 누른 뒤 다시 찾는다."""
         btn = self._in_any_frame(driver, self._find_send_btn)
+        if not btn and self._open_auth_entry(driver):
+            btn = self._in_any_frame(driver, self._find_send_btn)
+        return btn
+
+    def _click_send(self, driver) -> bool:
+        """'인증번호 발송/전송' 누르기. 안내 화면이면 [관리자 추가인증] 부터 누른다.
+        이미 눌러서 버튼이 사라진 상태(입력 단계·시간 초과)면
+        새로고침해 첫 화면으로 되돌린 뒤 한 번 더 찾는다."""
+        btn = self._find_send_or_entry(driver)
         if not btn:
             driver.switch_to.default_content()
             try:
@@ -4193,7 +4261,7 @@ return out;
                 time.sleep(4.0)
             except Exception:
                 return False
-            btn = self._in_any_frame(driver, self._find_send_btn)
+            btn = self._find_send_or_entry(driver)
         if not btn:
             driver.switch_to.default_content()
             return False
@@ -4274,7 +4342,8 @@ return out;
 
     def _resolve_admin_auth(self, driver) -> bool:
         """관리자 추가인증 화면을 휴대폰 자동전달/텔레그램 답장으로 푼다. 풀었으면 True.
-        예상 못 한 오류도 텔레그램에 남기고 False(=기존처럼 '로그인 필요')로 끝낸다."""
+        예상 못 한 오류도 텔레그램에 남기고 False(=기존처럼 '로그인 필요')로 끝낸다.
+        인증용 새 창을 열었으면 성공·실패와 상관없이 닫고 원래 창으로 돌아온다."""
         try:
             return self._resolve_admin_auth_inner(driver)
         except Exception as e:
@@ -4289,6 +4358,8 @@ return out;
             except Exception:
                 pass
             return False
+        finally:
+            self._auth_back_main(driver)
 
     def _resolve_admin_auth_inner(self, driver) -> bool:
         """같은 '막힘' 동안 자동 발송은 ADMIN_AUTH_AUTO_MAX 번까지(간격 AUTO_GAP_MIN).
