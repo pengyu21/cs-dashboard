@@ -1,10 +1,10 @@
 {
-  "version": "1.0.49",
-  "notes": "카카오 예약 추가인증: 안내 화면 [관리자 추가인증] 버튼 먼저 누르기",
+  "version": "1.0.50",
+  "notes": "카카오 인증 알림 1개로 합침·인증번호 표시, 실행 시 바로 수집 시작",
   "files": [
     {
       "name": "total.py",
-      "sha256": "df65fcd7f829316122882c5b41ef6f3ba04490ff0799b42b111a3aea023b8b4d"
+      "sha256": "1cb351faca2cc52626f08c9376f7af5e0e88f49490f95ffb9bb414a5261a9432"
     },
     {
       "name": "runner.py",

@@ -4340,10 +4340,35 @@ return out;
     def _auth_attempts(self) -> str:
         return f"자동 시도 {self._auth_auto_n}/{self.ADMIN_AUTH_AUTO_MAX}회"
 
-    def _resolve_admin_auth(self, driver) -> bool:
+    # ── 텔레그램 인증 알림 한 장 ───────────────────────────────
+    # '필요' 알림 하나만 보내고, 그 메시지를 고쳐 가며 발송 → 번호 수신 → 완료를 이어 적는다.
+    def _auth_card(self, guide: bool, tail: str = "") -> str:
+        where = getattr(self, "_auth_where", "")
+        head = "🔐 <b>카카오 관리자 추가인증 필요</b>" + (f" · {where}" if where else "")
+        steps = getattr(self, "_auth_steps", None) or []
+        body = "\n".join(steps)
+        if guide:
+            wait_min = self.ADMIN_AUTH_WAIT // 60
+            body += ("\n\n휴대폰 자동전달이 켜져 있으면 곧 자동으로 처리됩니다.\n"
+                     f"안 되면 받은 번호를 <b>이 메시지에 답장</b>으로 보내 주세요 ({wait_min}분 안).\n"
+                     f"번호를 다시 받으려면 /kakao · {self._auth_attempts()}")
+        return head + "\n\n" + body + (f"\n\n{tail}" if tail else "") + _collector_footer()
+
+    def _auth_step(self, icon: str, text: str) -> None:
+        self._auth_steps = (getattr(self, "_auth_steps", None) or []) + [
+            f"{icon} <code>{time.strftime('%H:%M:%S')}</code> {text}"]
+
+    def _auth_card_update(self, guide: bool, tail: str = "") -> None:
+        """카드 메시지를 고친다. 고치지 못하면(메시지 없음·오류) 새로 보낸다."""
+        text = self._auth_card(guide, tail)
+        if not edit_telegram(getattr(self, "_auth_msg", 0), text):
+            self._auth_msg = send_telegram_id(text)
+
+    def _resolve_admin_auth(self, driver, where: str = "") -> bool:
         """관리자 추가인증 화면을 휴대폰 자동전달/텔레그램 답장으로 푼다. 풀었으면 True.
         예상 못 한 오류도 텔레그램에 남기고 False(=기존처럼 '로그인 필요')로 끝낸다.
         인증용 새 창을 열었으면 성공·실패와 상관없이 닫고 원래 창으로 돌아온다."""
+        self._auth_where = where
         try:
             return self._resolve_admin_auth_inner(driver)
         except Exception as e:
@@ -4396,12 +4421,9 @@ return out;
             return False
         self._alog("'인증번호 발송' 누름")
         wait_min = self.ADMIN_AUTH_WAIT // 60
-        send_telegram(
-            "🔐 <b>카카오 관리자 추가인증 필요</b>\n"
-            "카카오톡으로 인증번호를 보냈습니다. 휴대폰 자동전달이 켜져 있으면 "
-            "곧 자동으로 처리됩니다.\n"
-            f"안 되면 받은 번호를 <b>이 메시지에 답장</b>으로 보내 주세요 ({wait_min}분 안).\n"
-            f"번호를 다시 받으려면 /kakao · {self._auth_attempts()}" + _collector_footer())
+        self._auth_steps = []
+        self._auth_step("📨", "카카오톡으로 인증번호 발송")
+        self._auth_msg = send_telegram_id(self._auth_card(guide=True))
 
         since = time.time() - 5
         sent_at = time.monotonic()
@@ -4417,6 +4439,8 @@ return out;
                     self._alog("텔레그램 /kakao 요청 받음")
                     if self._click_send(driver):
                         self._alog("'인증번호 발송' 다시 누름")
+                        self._auth_step("📨", "인증번호 다시 발송(/kakao)")
+                        self._auth_card_update(guide=True)
                         send_telegram("📨 인증번호를 다시 보냈습니다. 새 번호를 답장해 주세요.")
                         sent_at = time.monotonic()
                         end = sent_at + self.ADMIN_AUTH_WAIT
@@ -4425,22 +4449,29 @@ return out;
                     continue
                 took = int(time.monotonic() - sent_at)
                 self._alog(f"번호 수신({src}, 발송 {took}초 뒤) → 입력")
+                self._auth_step("📩", f"인증번호 <b>{_esc_html(val)}</b> 정상 수신 "
+                                      f"({src} · 발송 {took}초 뒤)")
                 ok, why = self._enter_code(driver, val)
                 if ok or not self._at_admin_auth(driver):
                     self._alog("완료 → 확인 팝업 → 인증 끝")
                     spent = int(time.time() - self._auth_since)
-                    send_telegram(f"✅ <b>카카오 추가인증 완료</b> ({src} · 감지부터 "
-                                  f"{spent // 60}분 {spent % 60}초) — 수집을 계속합니다."
-                                  + self._alog_text() + _collector_footer())
+                    self._auth_step("🔓", "번호 입력 → 로그인 완료")
+                    self._auth_card_update(
+                        guide=False,
+                        tail=f"✅ <b>인증 완료</b> — 수집을 계속합니다 "
+                             f"(감지부터 {spent // 60}분 {spent % 60}초)")
                     self._auth_since = 0
                     return True
                 self._alog(f"인증 실패: {why}")
+                self._auth_step("❌", f"입력 실패: {_esc_html(why)}")
+                self._auth_card_update(guide=True)
                 self._auth_report(driver, f"❌ <b>인증 실패</b> — {_esc_html(why)}\n"
                                           "번호를 다시 답장하거나 /kakao 로 재발송해 주세요."
                                           + self._alog_text())
             if not self._at_admin_auth(driver):     # 누군가 그 PC 에서 직접 풀었음
                 self._alog("화면이 넘어감(직접 인증된 것으로 보임)")
-                send_telegram("✅ 카카오 추가인증이 처리되었습니다." + self._alog_text())
+                self._auth_step("🔓", "화면이 넘어감(직접 인증된 것으로 보임)")
+                self._auth_card_update(guide=False, tail="✅ <b>인증 완료</b> — 수집을 계속합니다")
                 self._auth_since = 0
                 return True
         self._alog(f"{wait_min}분 동안 번호가 안 옴 → 대기 중단")
@@ -4780,7 +4811,7 @@ return out;
             try:
                 return self._scrape_chats(driver)
             except AdminAuthRequired:
-                if not self._resolve_admin_auth(driver):
+                if not self._resolve_admin_auth(driver, "카카오톡 채팅"):
                     raise
                 load_page(driver, self.LIST_URL, label=self.name)
                 return self._scrape_chats(driver)
@@ -4934,7 +4965,7 @@ return {heads: heads, rows: rows, pend: pend};
         try:
             return self._scrape_bookings_once(driver)
         except AdminAuthRequired:
-            if not self._resolve_admin_auth(driver):
+            if not self._resolve_admin_auth(driver, "카카오 예약"):
                 raise
             return self._scrape_bookings_once(driver)
 
@@ -5614,8 +5645,13 @@ def telegram_enabled() -> bool:
 
 def send_telegram(text: str) -> bool:
     """텔레그램 메시지 전송. 실패해도 수집을 막지 않도록 예외를 삼킨다."""
+    return bool(send_telegram_id(text))
+
+
+def send_telegram_id(text: str) -> int:
+    """send_telegram 과 같지만 보낸 메시지 번호를 돌려준다(나중에 고쳐 쓰기용). 실패면 0."""
     if not telegram_enabled():
-        return False
+        return 0
     import requests
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     try:
@@ -5627,10 +5663,33 @@ def send_telegram(text: str) -> bool:
         })
         if r.status_code != 200:
             print(f"[텔레그램] 전송 실패 {r.status_code}: {r.text[:150]}")
+            return 0
+        return int((r.json().get("result") or {}).get("message_id") or 0) or -1
+    except Exception as e:
+        print(f"[텔레그램] 전송 오류: {e}")
+        return 0
+
+
+def edit_telegram(msg_id: int, text: str) -> bool:
+    """이미 보낸 메시지 내용을 바꾼다. 실패해도 예외를 삼킨다."""
+    if not (telegram_enabled() and msg_id and msg_id > 0):
+        return False
+    import requests
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/editMessageText"
+    try:
+        r = requests.post(url, timeout=10, data={
+            "chat_id": TELEGRAM_CHAT_ID,
+            "message_id": msg_id,
+            "text": text,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": "true",
+        })
+        if r.status_code != 200 and "not modified" not in r.text:
+            print(f"[텔레그램] 수정 실패 {r.status_code}: {r.text[:150]}")
             return False
         return True
     except Exception as e:
-        print(f"[텔레그램] 전송 오류: {e}")
+        print(f"[텔레그램] 수정 오류: {e}")
         return False
 
 
@@ -6344,7 +6403,7 @@ class App(tk.Tk):
         self._fail_detail: Dict[str, str] = {}   # 채널명 → 실패 예외 원문(비고 열)
         self.collector_proc = None         # runner.py 백그라운드 프로세스
 
-        self.auto_var = tk.BooleanVar(value=False)  # 기본: 중지 — '수집기 켜기'로 수동 시작
+        self.auto_var = tk.BooleanVar(value=True)   # 기본: 실행하면 바로 수집 시작(끄기 버튼으로 중지)
         self.channel_var = tk.StringVar(value="전체")
         self.search_var = tk.StringVar()
 
