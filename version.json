@@ -1,6 +1,6 @@
 {
-  "version": "1.0.51",
-  "notes": "퍼플영 채널 추가(메일 인증번호 자동 로그인)",
+  "version": "1.0.52",
+  "notes": "퍼플영을 수집 순회 목록(runner.py)에 추가",
   "files": [
     {
       "name": "total.py",
@@ -8,7 +8,7 @@
     },
     {
       "name": "runner.py",
-      "sha256": "644174b6f8810d89f6ede09e27730a8289efb6189e5c862e2c9fc1c4565bcef7"
+      "sha256": "a5ee38ab67520025069e2e6ed6ef8ed3921cea6ce495c31b733b3ec846634bf4"
     }
   ]
 }

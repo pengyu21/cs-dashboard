@@ -37,7 +37,8 @@ from total import (BrowserHub, classify_error, claim_sheet_lock, refresh_sheet_l
                    _console_safe,
                    GangnamUnniChannel, BabitalkChannel, YeosinTicketChannel,
                    NaverMapChannel,
-                   OnlineConsultChannel, OnlineBookingChannel, KakaoTalkChannel)
+                   OnlineConsultChannel, OnlineBookingChannel, KakaoTalkChannel,
+                   PurpleYoungChannel, ENABLED)
 
 INTERVAL_SEC = 120      # 순회 주기(초). 2분. 채널 사이트 부하·차단 위험 때문에 60초 밑은 비권장
 
@@ -51,6 +52,9 @@ CHANNELS = [
     OnlineBookingChannel(),
     KakaoTalkChannel(),
 ]
+# 퍼플영: 이 PC 의 secrets.json 에 계정·relay_key 가 있을 때만(total.py ENABLED)
+if ENABLED.get("purpleyoung"):
+    CHANNELS.append(PurpleYoungChannel())
 
 
 def one_cycle(hub: BrowserHub) -> None:
