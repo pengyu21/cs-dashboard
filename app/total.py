@@ -4123,12 +4123,44 @@ class PurpleYoungChannel(BaseChannel):
             time.sleep(5)
         return ""
 
+    # ── 텔레그램 인증 카드(카카오 추가인증과 같은 모양) ──────────────
+    # 수집기가 인증메일을 요청한 순간 카드 1장을 보내고, 그 메시지를 고쳐 가며
+    # 요청 → 번호 수신 → 로그인 완료를 이어 적는다. 카드 없이 인증메일이 왔다면
+    # 사람이 직접 로그인한 것이다(누가 요청했는지 구분용).
+    def _card_step(self, icon: str, text: str) -> None:
+        self._card_steps = (getattr(self, "_card_steps", None) or []) + [
+            f"{icon} <code>{time.strftime('%H:%M:%S')}</code> {text}"]
+        self._card_send()
+
+    def _card_send(self, tail: str = "") -> None:
+        if not telegram_enabled():
+            return
+        text = ("🔐 <b>퍼플영 로그인 인증</b> · 수집기가 요청\n\n"
+                + "\n".join(getattr(self, "_card_steps", None) or [])
+                + (f"\n\n{tail}" if tail else "") + _collector_footer())
+        try:
+            if not edit_telegram(getattr(self, "_card_msg", 0), text):
+                self._card_msg = send_telegram_id(text)
+        except Exception as e:
+            print(f"[{self.name}] 텔레그램 인증 카드 오류: {e}")
+
+    def _card_fail(self, why: str) -> bool:
+        """로그인 실패 사유를 남기고, 카드가 이미 나갔으면 실패로 마무리한다."""
+        self.login_error = why
+        if getattr(self, "_card_msg", 0):
+            self._card_step("❌", _esc_html(why))
+            spent = int(time.time() - self._card_t0)
+            self._card_send(f"⚠️ 인증 실패 — 다음 사이클에 다시 시도합니다 "
+                            f"(요청부터 {spent // 60}분 {spent % 60}초)")
+        return False
+
     def login(self, driver) -> bool:
         from selenium.webdriver.common.by import By
         from selenium.webdriver.common.keys import Keys
         from selenium.webdriver.support import expected_conditions as EC
         from selenium.webdriver.support.ui import WebDriverWait
 
+        self._card_msg, self._card_steps = 0, []
         self.login_attempted = False
         self.login_error = ""
         if not (self.USER_ID and self.USER_PW):
@@ -4189,32 +4221,35 @@ class PurpleYoungChannel(BaseChannel):
         if self._click_text(driver, "확인", "발송", "메일 발송", "보내기"):
             self._pause(1.2, 2.0)
         print(f"[{self.name}] 인증번호 메일 요청 — Gmail 에서 번호를 기다립니다")
+        self._card_t0 = time.time()
+        self._card_step("📨", "이메일로 인증번호 요청")
         code = self._wait_code(since)
         if not code:
-            self.login_error = f"{self.CODE_WAIT_SEC}초 안에 인증 메일 번호를 받지 못했습니다"
-            return False
+            return self._card_fail(f"{self.CODE_WAIT_SEC}초 안에 인증 메일 번호를 받지 못했습니다")
+        self._card_step("📩", f"인증번호 <b>{_esc_html(code)}</b> 메일 수신 "
+                              f"(요청 {int(time.time() - self._card_t0)}초 뒤)")
 
         boxes = [e for e in self._visible(driver, By.CSS_SELECTOR, "input")
                  if (e.get_attribute("type") or "text") in ("text", "tel", "number")]
         if not boxes:
-            self.login_error = "인증번호 입력칸을 찾지 못했습니다"
-            return False
+            return self._card_fail("인증번호 입력칸을 찾지 못했습니다")
         box = boxes[-1]
         self._pause(1.0, 2.0)
         box.click()
         self._pause(0.3, 0.6)
         if not self._fill(box, code):
-            self.login_error = "인증번호 입력이 반영되지 않았습니다"
-            return False
+            return self._card_fail("인증번호 입력이 반영되지 않았습니다")
         self._pause(0.8, 1.5)
         if not self._click_text(driver, "확인"):
             box.send_keys(Keys.ENTER)
         try:
             WebDriverWait(driver, 15).until(lambda d: self.is_logged_in(d))
         except Exception:
-            self.login_error = "인증번호 확인 뒤 넘어가지 않았습니다(번호 만료/불일치)"
-            return False
+            return self._card_fail("인증번호 확인 뒤 넘어가지 않았습니다(번호 만료/불일치)")
         print(f"[{self.name}] 인증 완료 — 로그인됨")
+        self._card_step("🔓", "번호 입력 → 로그인 완료")
+        spent = int(time.time() - self._card_t0)
+        self._card_send(f"✅ 인증 완료 — 수집을 계속합니다 (요청부터 {spent // 60}분 {spent % 60}초)")
         self._settle(driver, 3.0, 5.0)           # 로그인 직후 바로 목록으로 뛰지 않게
         return True
 
