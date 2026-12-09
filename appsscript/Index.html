@@ -512,6 +512,10 @@
     }
     .go:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
     .tile .go { margin-top: auto; width: 100%; justify-content: center; }
+    /* 묶음 카드(온라인 상담·예약)는 바로가기 버튼 2개를 나란히 */
+    .tile .gos { margin-top: auto; display: flex; gap: 6px; }
+    .tile.grp .cname { word-break: keep-all; overflow-wrap: normal; }
+    .tile .gos .go { margin-top: 0; flex: 1; padding: 5px 4px; }
     .empty { padding: 34px; text-align: center; color: var(--text-3); font-size: 13.5px; }
 
     /* ── 화면 전환 탭(실시간 / 초진기록) ───────────────────── */
@@ -1205,7 +1209,8 @@
       "강남언니": "#EC4899", "바비톡": "#8B5CF6", "여신티켓": "#FF4757",
       "네이버지도": "#03C75A",
       "온라인상담": "#1E90FF", "온라인예약": "#FF9500", "카카오톡": "#E0AC00",
-      "인스타_잠재고객": "#C13584"
+      "인스타_잠재고객": "#C13584",
+      "퍼플영": "#7E22CE"
     };
     const URLS = {
       "강남언니":   "https://partner.gangnamunni.com/consultation",
@@ -1215,7 +1220,8 @@
       "온라인상담": "https://www.byulstar.com/manager/main/counsel/counsel_list.php",
       "온라인예약": "https://www.byulstar.com/manager/online/list.php",
       "카카오톡":   "https://business.kakao.com/_hxlKxcxd/chats",
-      "인스타_잠재고객": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_ID/edit?gid=724072772#gid=724072772"
+      "인스타_잠재고객": "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_ID/edit?gid=724072772#gid=724072772",
+      "퍼플영":     "https://partner.purpleyoung.com/event-applications"
     };
     // 채널 안에서 '종류'가 갈리는 항목. 수집기(total.py)가 '내용' 앞에 표식을 붙여 보내고
     // 여기서 표식을 떼어 꼬리표 + 전용 바로가기로 바꾼다.
@@ -1230,6 +1236,37 @@
     ];
     const subkindOf = r => SUBKINDS.find(
       k => k.channel === r[0] && String(r[2] || "").startsWith(k.mark)) || null;
+
+    // ── 카드 묶음: 여러 채널을 카드 1장에 합쳐 보여준다(칸 절약) ─────────
+    // 숫자 = 합계, 아래에 '상담 n · 예약 n' 내역, 바로가기는 채널별로 버튼 2개.
+    const TILE_GROUPS = [
+      { title: "온라인 상담⁠·⁠예약", color: CH["온라인상담"], icon: "온라인상담",
+        members: [{ name: "온라인상담", short: "상담" }, { name: "온라인예약", short: "예약" }] }
+    ];
+    function groupTileHtml(g, parts) {
+      const isFail = c => isNaN(parseInt(c.count));
+      const fails = parts.filter(isFail);
+      const num = parts.reduce((s, c) => s + (parseInt(c.count) || 0), 0);
+      const allFail = fails.length === parts.length;
+      const cls = fails.length ? "failed" : (num > 0 ? "active" : "zero");
+      const sub = '<span class="brk">' + g.members.map(m => {
+        const c = parts.find(p => p.name === m.name);
+        if (!c) return null;
+        return esc(m.short) + " " + (isFail(c) ? "!" : parseInt(c.count));
+      }).filter(Boolean).join(" · ") + '</span>';
+      const tip = fails.length
+        ? ' title="' + esc(fails.map(c => c.name + ": " + c.count + (c.note ? " — " + c.note : "")).join("\n")) + '"'
+        : '';
+      const body = '<div class="num">' + (allFail ? "!" : num) + '</div><div class="sub">' + sub + '</div>' +
+        (fails.length ? '<div class="flag err">⚠️ 확인 필요</div>' : '<div class="flag">확인 필요</div>');
+      const gos = '<div class="gos">' + g.members.filter(m => parts.some(p => p.name === m.name)).map(m =>
+        '<a class="go" href="' + esc(URLS[m.name] || "#") + '" target="_blank" rel="noopener">' +
+        esc(m.short) + ' ↗</a>').join("") + '</div>';
+      return '<div class="tile grp ' + cls + '" style="--ch:' + g.color + '"' + tip + '>' +
+        '<div class="thead"><span class="ico">' + icon(g.icon) + '</span>' +
+        '<span class="cname">' + esc(g.title) + '</span></div>' +
+        body + gos + '</div>';
+    }
     // 카카오 예약 '확인' 체크 키 — Code.gs 의 ackKey_ 와 같아야 한다(채널|이름|시각|연락처)
     const ackKey = r => [r[0], r[1], r[3], r[4]].join("|");
     // 카카오톡 박스의 '예약대기 n명' 배지 + 펼치면 명단(건마다 되돌리기).
@@ -1258,7 +1295,8 @@
       "온라인상담": '<path d="M3 11h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H4a1 1 0 0 1-1-1v-6a9 9 0 0 1 18 0v6a1 1 0 0 1-1 1h-2a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/>',
       "온라인예약": '<path d="M8 2v4"/><path d="M16 2v4"/><rect width="18" height="18" x="3" y="4" rx="2"/><path d="M3 10h18"/><path d="m9 16 2 2 4-4"/>',
       "카카오톡":   '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>',
-      "인스타_잠재고객": '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>'
+      "인스타_잠재고객": '<path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3z"/><circle cx="12" cy="13" r="3"/>',
+      "퍼플영":     '<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/>'
     };
     const icon = name =>
       '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" ' +
@@ -1571,7 +1609,23 @@
         b.n++;
       });
 
-      document.getElementById("tiles").innerHTML = (data.channels || []).map(c => {
+      // 칸이 모자라서 묶어 보여줄 채널들(카드 1장 = 여러 채널). 시트·수집기는 그대로.
+      const tileList = [];
+      (data.channels || []).forEach(c => {
+        const g = TILE_GROUPS.find(g => g.members.some(m => m.name === c.name));
+        if (!g) { tileList.push(c); return; }
+        let gt = tileList.find(t => t.group === g);
+        if (!gt) { gt = { group: g, parts: [] }; tileList.push(gt); }
+        gt.parts.push(c);
+      });
+      // 퍼플영 계정이 없는 PC 의 수집기는 퍼플영을 안 보낸다(total.py ENABLED) →
+      // 그때는 '수집 준비 중' 자리만 잡아 둔다. 실패 집계·알람에는 안 들어가도록
+      // chs 가 아닌 화면용 목록에만 넣는다.
+      if (!(data.channels || []).some(c => c.name === "퍼플영"))
+        tileList.push({ name: "퍼플영", count: "0", placeholder: true });
+
+      document.getElementById("tiles").innerHTML = tileList.map(c => {
+        if (c.group) return groupTileHtml(c.group, c.parts);
         const color = CH[c.name] || "#888";
         const url = URLS[c.name] || "#";
         const failed = isNaN(parseInt(c.count));      // 숫자 아님 → count 가 곧 실패 사유
@@ -1588,7 +1642,7 @@
           ? '<span class="brk">' + esc(bk.base) + " " + (num - bk.n) +
             Object.keys(bk.tags).map(t => " · " + esc(t) + " " + bk.tags[t]).join("") +
             '</span>'
-          : "미확인 상담";
+          : (c.placeholder ? "수집 준비 중" : "미확인 상담");
         const body = failed
           ? '<div class="num">!</div><div class="sub">' + esc(c.count || "수집 실패") + '</div>' +
             '<div class="flag err">⚠️ 확인 필요</div>'

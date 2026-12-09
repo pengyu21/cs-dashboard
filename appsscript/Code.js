@@ -8,7 +8,7 @@ const SHEET_URL = "https://docs.google.com/spreadsheets/d/YOUR_GOOGLE_ID/edit";
 const TAB = "대시보드2";
 
 // 각 채널 시트(A1 에 '…업데이트 완료 · PC' 스탬프가 있음). 인스타는 스크랩 대상 아님.
-const CHANNEL_TABS = ["강남언니", "바비톡", "여신티켓", "네이버지도", "온라인상담", "온라인예약", "카카오톡"];
+const CHANNEL_TABS = ["강남언니", "바비톡", "여신티켓", "네이버지도", "온라인상담", "온라인예약", "카카오톡", "퍼플영"];
 
 // ── '금일 현황' 보드 ────────────────────────────────────────────────
 // 대시보드와 다른 문서라 ID 로 따로 연다(웹앱 실행 계정에 읽기 권한이 있어야 함).
@@ -74,6 +74,8 @@ function TEST_명단() {
 function doGet(e) {
   // 휴대폰 → 카카오 추가인증 번호 중계(카카오인증.js)
   if (e && e.parameter && e.parameter.relay === "kakao") return kakaoRelay_(e.parameter);
+  // 수집기 → 퍼플영 로그인 인증번호를 Gmail 에서 조회(퍼플영인증.js)
+  if (e && e.parameter && e.parameter.relay === "purplemail") return purpleMailCode_(e.parameter);
   const share = !!(e && e.parameter && e.parameter.view === "share");
   const t = HtmlService.createTemplateFromFile("Index");
   t.share = share;
