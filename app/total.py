@@ -449,6 +449,18 @@ def _cell_lines_dom(driver, el) -> List[str]:
     return [ln.strip() for ln in (txt or "").split(chr(10)) if ln.strip()]
 
 
+def _table_heads(driver, table_css: str) -> list:
+    """표 머리글(th) 글자 목록 — 화면 구조 변경 감지용. 못 읽으면 빈 목록
+    (빈 목록이면 check_page_changes 가 비교를 건너뛰지 않으니 호출부에서 그대로 둔다)."""
+    try:
+        return [t for t in (driver.execute_script(
+            "var t=document.querySelector(arguments[0]);"
+            "return t?[...t.querySelectorAll('th')].map(e=>e.innerText.trim()):[];",
+            table_css) or []) if t]
+    except Exception:
+        return []
+
+
 def _to_sheet_date(s: str):
     """다양한 날짜 포맷 → 시트가 날짜값으로 인식할 문자열.
     - 날짜+시각: 'YYYY-MM-DD HH:MM' 로 통일
@@ -986,6 +998,7 @@ class BrowserHub:
             (반복 자동 로그인으로 계정이 플래그되는 것 방지)"""
         from selenium.common.exceptions import NoSuchWindowException
 
+        ch.scrape_broke = False                    # 이번 사이클 판정(로그인 실패면 False 유지)
         with self.lock:
             self._accept_alert()                   # 이전 채널의 잔여 alert 정리(연쇄 차단 방지)
             try:
@@ -1061,9 +1074,13 @@ class BrowserHub:
                       f"({ch.login_error}) — 새로고침하고 곧장 다시 시도")
                 self._open_list(ch)
             self._backoff.pop(ch.key, None)        # 로그인 정상(수동 포함) → 백오프 해제
+            ch.scrape_broke = False
             try:
                 return ch.scrape(self.driver)
             except Exception as e:
+                # 로그인까지는 됐는데 목록 화면에서 막혔다 = 화면 구조 변경 가능성.
+                # 연속으로 이어지면 check_scrape_breaks 가 텔레그램으로 알린다.
+                ch.scrape_broke = True
                 # 스크랩 '도중' 탭이 죽으면(메모리 부족 등) 기다리던 요소가 영영
                 # 안 나타나 '시간 초과'로만 보인다 — 실제 사유를 붙여 올린다.
                 # (다음 사이클의 _open_list 가 새 탭으로 다시 접속해 복구한다)
@@ -3365,6 +3382,12 @@ class NaverMapChannel(BaseChannel):
         if not isinstance(data, list):
             raise RuntimeError(f"예약 API 응답이 목록이 아님: {str(data)[:120]}")
 
+        if data:                                # 비어 있으면 이전 지문 유지
+            need = ["bookingId", "regDateTime", "name", "phone", "startDate"]
+            self.signature["예약 API 필드"] = [k for k in need
+                                              if any(k in r for r in data)]
+        self.row_keys = [str(r.get("bookingId", "")) for r in data
+                         if not r.get("cancelledDateTime")]
         out = []
         for r in data:
             if (r.get("ownerCommentBody") or "").strip():   # CS메모 있으면 = 확인함 → 제외
@@ -3644,6 +3667,7 @@ class YeosinTicketChannel(BaseChannel):
             raise RuntimeError("상담 신청 목록의 열 구성이 바뀐 것 같습니다"
                                " (머리글 '신청 일시'를 찾지 못함)")
         names = [self._flat(h) for h in hdr]
+        self.signature["상담표 머리글"] = [n for n in names if n]   # 개편 감지용
         idx = {n: i for i, n in enumerate(names) if n}
         missing = [c for c in self.SHEET_COLS if c not in idx]
         if missing:
@@ -3658,11 +3682,13 @@ class YeosinTicketChannel(BaseChannel):
                                % (n, len(rows)))
 
         out, masked_n = [], 0
+        self.row_keys = []
         for row in rows:
             cells = row.find_elements(By.XPATH, "./*")
             if len(cells) < len(names):
                 continue                        # 빈 행/안내 행
             vals = {n: self._flat(cells[i]) for n, i in idx.items()}
+            self.row_keys.append("|".join(vals.get(c, "") for c in self.SHEET_COLS[:3]))
             if vals.get("신청 상태") != self.WAIT_STATUS:
                 continue                        # 필터가 안 먹은 화면 대비(2차 확인)
             reg = vals.get("신청 일시", "")
@@ -3861,11 +3887,14 @@ class OnlineConsultChannel(ByulstarBase):
         time.sleep(1)
 
         rows = driver.find_elements(By.CSS_SELECTOR, "#AllCheckFrm > table > tbody > tr")
+        self.signature["목록 머리글"] = _table_heads(driver, "#AllCheckFrm > table")
+        self.row_keys = []
         out = []
         for row in rows:
             tds = row.find_elements(By.TAG_NAME, "td")
             if len(tds) < 11:
                 continue
+            self.row_keys.append(tds[0].text.strip())
             newbi = self._newbi_value(driver, row)
             if newbi != self.TARGET_NEWBI:          # '미분류' 아닌 행 제외
                 continue
@@ -3934,11 +3963,14 @@ class OnlineBookingChannel(ByulstarBase):
         time.sleep(1)
 
         rows = driver.find_elements(By.CSS_SELECTOR, "table.list_table tbody tr")
+        self.signature["목록 머리글"] = _table_heads(driver, "table.list_table")
+        self.row_keys = []
         out = []
         for row in rows:
             tds = row.find_elements(By.TAG_NAME, "td")
             if len(tds) < 10:                       # 헤더행/빈행 제외
                 continue
+            self.row_keys.append(tds[0].text.strip())
             confirm = self.select_value(row)         # td#1 확인유무 select 선택값
             if confirm != self.TARGET_CONFIRM:       # '미확인' 아닌 행 제외
                 continue
@@ -4049,6 +4081,19 @@ class PurpleYoungChannel(BaseChannel):
 
     def is_logged_in(self, driver) -> bool:
         return "/login" not in driver.current_url and not self._on_code_page(driver)
+
+    def _settle(self, driver, a=1.5, b=3.0, timeout=30) -> None:
+        """페이지 로딩이 끝날 때까지(최대 timeout 초) 기다린 뒤 a~b 초 더 쉰다.
+        인터넷이 느릴 때 반쯤 그려진 화면을 읽지 않게 한다."""
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                if driver.execute_script("return document.readyState") == "complete":
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+        self._pause(a, b)
 
     # ── 인증번호: 웹앱이 Gmail 에서 찾아 준다 ────────────────────
     def _mail_code(self, since: float) -> str:
@@ -4170,6 +4215,7 @@ class PurpleYoungChannel(BaseChannel):
             self.login_error = "인증번호 확인 뒤 넘어가지 않았습니다(번호 만료/불일치)"
             return False
         print(f"[{self.name}] 인증 완료 — 로그인됨")
+        self._settle(driver, 3.0, 5.0)           # 로그인 직후 바로 목록으로 뛰지 않게
         return True
 
     # ── 상담 신청자 관리 ─────────────────────────────────────────
@@ -4198,7 +4244,8 @@ class PurpleYoungChannel(BaseChannel):
 
     def scrape(self, driver) -> List[dict]:
         """'상담 상태'가 미확인이면서 '메모'가 0건인 행만. 표를 못 찾으면 예외(시트 보호)."""
-        end = time.time() + 20
+        self._settle(driver, 1.5, 3.0)
+        end = time.time() + 45                  # 느린 인터넷 대비 넉넉히
         got = None
         while time.time() < end:
             got = driver.execute_script(self._JS_TABLE)
@@ -4206,11 +4253,18 @@ class PurpleYoungChannel(BaseChannel):
                 break
             time.sleep(1)
         if not got or not got[0]:
-            raise RuntimeError("상담 신청자 표를 찾지 못했습니다(화면 구조 변경?)")
-        time.sleep(1)
-        headers, rows = driver.execute_script(self._JS_TABLE)
+            raise RuntimeError("상담 신청자 표를 45초 안에 찾지 못했습니다(화면 구조 변경?)")
+        # 행이 다 그려질 때까지 — 2초 간격으로 두 번 같은 행 수가 나와야 읽는다
+        prev_n = -1
+        for _ in range(10):
+            time.sleep(2)
+            got = driver.execute_script(self._JS_TABLE) or got
+            if len(got[1]) == prev_n:
+                break
+            prev_n = len(got[1])
+        headers, rows = got
         norm = [re.sub(r"\s", "", h) for h in headers]
-        self.signature = {"headers": norm}
+        self.signature["상담표 머리글"] = [h for h in headers if h]
 
         def col(*keys):
             for i, h in enumerate(norm):
@@ -5137,7 +5191,17 @@ return out;
         time.sleep(1.5)
 
         out = []
-        for blk in driver.find_elements(By.CSS_SELECTOR, "a.link_chat"):
+        blks = driver.find_elements(By.CSS_SELECTOR, "a.link_chat")
+        if blks:
+            parts = []
+            for label, sel in (("이름", "span.txt_name"), ("내용", "p.txt_info"),
+                               ("날짜", "span.txt_date")):
+                if any(b.find_elements(By.CSS_SELECTOR, sel) for b in blks[:5]):
+                    parts.append(label)
+            self.signature["채팅 목록 구성"] = parts
+        # ※ 채팅은 row_keys(조용한 0건 감시)를 두지 않는다 — 직원이 수집 전에
+        #   바로 읽는 일이 잦아 '새 채팅은 있는데 0건' 이 정상적으로 자주 생긴다.
+        for blk in blks:
             n = self._unread(blk)
             if n < 1:                           # 안 읽은 채팅만
                 continue
@@ -6411,6 +6475,42 @@ def check_silent_zero(results: list) -> None:
     _save_drift_state(state)
 
 
+SCRAPE_BREAK_STRIKES = 3     # 로그인 뒤 목록에서 막힌 게 몇 사이클 이어지면 알릴지
+SCRAPE_BREAK_RENOTIFY_H = 6  # 계속 막혀 있으면 몇 시간마다 다시 알릴지
+
+
+def check_scrape_breaks(results: list) -> None:
+    """'로그인은 됐는데 목록 화면에서 기다리던 요소를 못 찾는' 실패가 이어지면 알린다.
+
+    사이트가 화면을 크게 바꾸면 표·버튼을 못 찾아 '시간 초과'로만 끝난다.
+    한 번은 인터넷이 느린 탓일 수 있어 SCRAPE_BREAK_STRIKES 번 연속일 때 알리고,
+    해결될 때까지 SCRAPE_BREAK_RENOTIFY_H 시간마다 다시 알린다.
+    로그인 실패·브라우저 끊김은 여기 오지 않는다(일반 수집 실패 알림이 따로 나간다)."""
+    state = _load_drift_state()
+    brk, now = state.setdefault("brk", {}), time.time()
+    for ch, items in results:
+        rec = brk.get(ch.key) or {}
+        if not (isinstance(items, CollectError) and getattr(ch, "scrape_broke", False)):
+            if rec.get("notified"):             # 알렸던 채널이 풀렸으면 한 번 알림
+                send_telegram(f"✅ <b>{_esc_html(ch.name)} 목록 화면 정상화</b>\n"
+                              f"다시 정상적으로 읽고 있습니다." + _collector_footer())
+            brk.pop(ch.key, None)
+            continue
+        rec["strikes"] = int(rec.get("strikes", 0)) + 1
+        rec["reason"] = items.detail
+        if (rec["strikes"] >= SCRAPE_BREAK_STRIKES
+                and now - float(rec.get("notified") or 0) >= SCRAPE_BREAK_RENOTIFY_H * 3600):
+            msg = (f"🧬 <b>{_esc_html(ch.name)} 화면 구조 변경 의심</b>\n"
+                   f"로그인은 되는데 목록 화면을 {rec['strikes']}번 연속 읽지 못했습니다.\n"
+                   f"<i>{_esc_html(items.detail[:200])}</i>\n\n"
+                   f"사이트 화면이 바뀌었을 수 있습니다 — 직접 열어 확인해 주세요.")
+            print(_console_safe(msg))
+            if send_telegram(msg + _collector_footer()):
+                rec["notified"] = now
+        brk[ch.key] = rec
+    _save_drift_state(state)
+
+
 def write_dashboard(results: list) -> None:
     """
     results: [(channel, items|None)]  (None=이번 사이클 수집 실패)
@@ -6504,7 +6604,7 @@ def write_dashboard(results: list) -> None:
         print(f"[텔레그램] 알림 처리 오류: {e}")
 
     # 사이트 개편 감지(화면 구조 변경 · 조용한 0건). 실패해도 시트 기록은 계속.
-    for _fn in (check_page_changes, check_silent_zero):
+    for _fn in (check_page_changes, check_silent_zero, check_scrape_breaks):
         try:
             _fn(results)
         except Exception as e:

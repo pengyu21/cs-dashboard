@@ -1,10 +1,10 @@
 {
-  "version": "1.0.52",
-  "notes": "퍼플영을 수집 순회 목록(runner.py)에 추가",
+  "version": "1.0.53",
+  "notes": "퍼플영 로그인 후 여유 + 전 채널 화면 구조 변경 텔레그램 알림",
   "files": [
     {
       "name": "total.py",
-      "sha256": "ac717255583319341a66c945a749c4fe6f042fa27fa47f50da3be1616788930c"
+      "sha256": "e875d4b4c044a6cb0498ce851dc740858d15b7684814f808d5b17fcad561b55d"
     },
     {
       "name": "runner.py",
