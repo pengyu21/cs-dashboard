@@ -149,6 +149,9 @@ ENABLED: Dict[str, bool] = {
     "online_consult": True,
     "online_booking": True,
     "kakaotalk": True,
+    # 퍼플영: 이 PC 의 secrets.json 에 계정과 인증번호 조회 키가 있을 때만 켠다.
+    # (없는 PC 에서 매 사이클 '로그인 실패'·텔레그램 실패 알림이 나가지 않게)
+    "purpleyoung": bool(account("purpleyoung")[0] and SECRETS.get("relay_key")),
 }
 
 
@@ -3974,6 +3977,290 @@ class OnlineBookingChannel(ByulstarBase):
         return []
 
 
+@register
+class PurpleYoungChannel(BaseChannel):
+    """퍼플영 파트너센터 — 상담 신청자 관리에서 '미확인' + 메모 0건만.
+
+    로그인은 아이디/비번 뒤에 '인증번호' 2단계가 붙는다. 번호는 카톡(알림에 번호가
+    안 보임) 대신 '카카오톡 수신이 불가하신가요?' → 메일로 받는다. 메일은
+    psask@byuls.com(공유 메일)로 와서 웹앱 계정(ysg@byuls.com) Gmail 에도 들어오고,
+    웹앱 ?relay=purplemail 이 그 메일에서 번호를 꺼내 준다(appsscript/퍼플영인증.js).
+    → 사람 손 없이 로그인된다. 세션은 크롬 프로필에 남아 인증은 가끔만 필요하다.
+
+    secrets.json 에 필요: accounts.purpleyoung(id/pw), webapp_url, relay_key
+    """
+    key, name, color = "purpleyoung", "퍼플영", "#7E22CE"
+    LOGIN_URL = "https://partner.purpleyoung.com/login"
+    LIST_URL = "https://partner.purpleyoung.com/event-applications"
+    USER_ID, USER_PW = account("purpleyoung")
+    # 한 번 시도할 때마다 인증 메일이 나간다 → 한 사이클에 한 번만
+    LOGIN_TRY_PER_CYCLE = 1
+    CODE_WAIT_SEC = 150          # 인증번호 유효 약 2분
+
+    SHEET_TAB = "퍼플영"
+    SHEET_START = "B3"
+    SHEET_CLEAR = "B3:I1000"
+    # B이벤트명 C선택한옵션 D이름 E휴대폰번호 F희망연락수단 G신청일시 H상담상태 I메모
+
+    # ── 사람처럼 천천히(너무 빠르면 어색하고 차단 위험) ──────────────
+    @staticmethod
+    def _pause(a=0.8, b=1.6):
+        time.sleep(random.uniform(a, b))
+
+    @staticmethod
+    def _fill(box, text) -> bool:
+        """통째로 넣고 값이 정확히 들어갔는지 확인(최대 3번). 클립보드는 안 쓴다."""
+        from selenium.webdriver.common.keys import Keys
+        for _ in range(3):
+            box.send_keys(Keys.CONTROL, "a")
+            box.send_keys(Keys.DELETE)
+            box.send_keys(text)
+            time.sleep(0.3)
+            if (box.get_attribute("value") or "") == text:
+                return True
+        return False
+
+    @staticmethod
+    def _visible(driver, by, sel):
+        return [e for e in driver.find_elements(by, sel) if e.is_displayed()]
+
+    def _click_text(self, driver, *texts) -> bool:
+        from selenium.webdriver.common.by import By
+        for t in texts:
+            for xp in (f"//button[normalize-space(.)='{t}']",
+                       f"//*[@role='button' or self::a or self::div or self::span]"
+                       f"[normalize-space(.)='{t}']"):
+                els = self._visible(driver, By.XPATH, xp)
+                if els:
+                    driver.execute_script("arguments[0].click();", els[-1])
+                    return True
+        return False
+
+    @staticmethod
+    def _body_text(driver) -> str:
+        from selenium.webdriver.common.by import By
+        try:
+            return driver.find_element(By.TAG_NAME, "body").text or ""
+        except Exception:
+            return ""
+
+    def _on_code_page(self, driver) -> bool:
+        return "인증번호 입력" in self._body_text(driver)
+
+    def is_logged_in(self, driver) -> bool:
+        return "/login" not in driver.current_url and not self._on_code_page(driver)
+
+    # ── 인증번호: 웹앱이 Gmail 에서 찾아 준다 ────────────────────
+    def _mail_code(self, since: float) -> str:
+        key = SECRETS.get("relay_key", "")
+        if not (WEBAPP_URL and key):
+            return ""
+        import requests
+        try:
+            r = requests.get(WEBAPP_URL, timeout=20, params={
+                "relay": "purplemail", "key": key, "since": int(since)})
+            t = (r.text or "").strip()
+        except Exception as e:
+            print(f"[{self.name}] 인증번호 조회 오류: {e}")
+            return ""
+        if t.startswith("OK "):
+            return re.sub(r"\D", "", t[3:])
+        if t != "WAIT":
+            print(f"[{self.name}] 인증번호 조회 응답: {t[:100]}")
+        return ""
+
+    def _wait_code(self, since: float) -> str:
+        end = time.time() + self.CODE_WAIT_SEC
+        while time.time() < end:
+            c = self._mail_code(since)
+            if c:
+                return c
+            time.sleep(5)
+        return ""
+
+    def login(self, driver) -> bool:
+        from selenium.webdriver.common.by import By
+        from selenium.webdriver.common.keys import Keys
+        from selenium.webdriver.support import expected_conditions as EC
+        from selenium.webdriver.support.ui import WebDriverWait
+
+        self.login_attempted = False
+        self.login_error = ""
+        if not (self.USER_ID and self.USER_PW):
+            self.login_error = "secrets.json 에 퍼플영 계정(accounts.purpleyoung)이 없습니다"
+            return False
+        if not (WEBAPP_URL and SECRETS.get("relay_key")):
+            self.login_error = "secrets.json 에 webapp_url / relay_key 가 없습니다(인증번호 조회용)"
+            return False
+
+        driver.get(self.LOGIN_URL)
+        try:
+            pw_box = WebDriverWait(driver, 20).until(EC.presence_of_element_located(
+                (By.CSS_SELECTOR, "input[type='password']")))
+        except Exception:
+            if self.is_logged_in(driver):          # 이미 로그인돼 있어 튕겨 나감
+                return True
+            self.login_error = "로그인 화면이 열리지 않았습니다"
+            return False
+        ids = self._visible(driver, By.CSS_SELECTOR,
+                            "input[type='text'], input[type='email'], input:not([type])")
+        if not ids:
+            self.login_error = "아이디 입력칸을 찾지 못했습니다"
+            return False
+        self._pause(1.0, 2.0)
+        for box, val in ((ids[0], self.USER_ID), (pw_box, self.USER_PW)):
+            box.click()
+            self._pause(0.3, 0.6)
+            if not self._fill(box, val):
+                self.login_error = "아이디/비밀번호 입력이 반영되지 않았습니다"
+                return False
+            self._pause(0.6, 1.2)
+        self._pause(0.8, 1.5)
+        self.login_attempted = True
+        if not self._click_text(driver, "로그인"):
+            pw_box.send_keys(Keys.ENTER)
+
+        try:
+            WebDriverWait(driver, 15).until(
+                lambda d: self._on_code_page(d) or self.is_logged_in(d))
+        except Exception:
+            self.login_error = "로그인 버튼 뒤 화면이 바뀌지 않았습니다(아이디/비번 확인)"
+            return False
+        if self.is_logged_in(driver):
+            return True
+
+        # 인증번호 — 카톡 대신 메일로 받는다
+        since = time.time() - 30                   # PC·구글 시계 차이 여유
+        links = self._visible(
+            driver, By.XPATH,
+            "//*[contains(normalize-space(.), '카카오톡 수신이 불가')]"
+            "[not(.//*[contains(normalize-space(.), '카카오톡 수신이 불가')])]")
+        if not links:
+            self.login_error = "'카카오톡 수신이 불가하신가요?' 링크를 찾지 못했습니다"
+            return False
+        self._pause(1.5, 2.5)
+        driver.execute_script("arguments[0].click();", links[-1])
+        self._pause(1.5, 2.5)
+        if self._click_text(driver, "확인", "발송", "메일 발송", "보내기"):
+            self._pause(1.2, 2.0)
+        print(f"[{self.name}] 인증번호 메일 요청 — Gmail 에서 번호를 기다립니다")
+        code = self._wait_code(since)
+        if not code:
+            self.login_error = f"{self.CODE_WAIT_SEC}초 안에 인증 메일 번호를 받지 못했습니다"
+            return False
+
+        boxes = [e for e in self._visible(driver, By.CSS_SELECTOR, "input")
+                 if (e.get_attribute("type") or "text") in ("text", "tel", "number")]
+        if not boxes:
+            self.login_error = "인증번호 입력칸을 찾지 못했습니다"
+            return False
+        box = boxes[-1]
+        self._pause(1.0, 2.0)
+        box.click()
+        self._pause(0.3, 0.6)
+        if not self._fill(box, code):
+            self.login_error = "인증번호 입력이 반영되지 않았습니다"
+            return False
+        self._pause(0.8, 1.5)
+        if not self._click_text(driver, "확인"):
+            box.send_keys(Keys.ENTER)
+        try:
+            WebDriverWait(driver, 15).until(lambda d: self.is_logged_in(d))
+        except Exception:
+            self.login_error = "인증번호 확인 뒤 넘어가지 않았습니다(번호 만료/불일치)"
+            return False
+        print(f"[{self.name}] 인증 완료 — 로그인됨")
+        return True
+
+    # ── 상담 신청자 관리 ─────────────────────────────────────────
+    _JS_TABLE = r"""
+    const t = [...document.querySelectorAll('table')]
+      .find(t => /상담\s*상태/.test(t.innerText) && /메모/.test(t.innerText));
+    if (!t) return null;
+    const hs = [...t.querySelectorAll('thead th, thead td')].map(e => e.innerText.trim());
+    const rows = [...t.querySelectorAll('tbody tr')].map(
+      tr => [...tr.querySelectorAll('td')].map(td => td.innerText.trim()));
+    return [hs, rows];
+    """
+
+    @staticmethod
+    def _kdate(s: str) -> str:
+        """'2026-12-08 오후 03:18' → '2026-12-08 15:18'. 못 읽으면 원문."""
+        m = re.match(r"(\d{4})-(\d{2})-(\d{2})\s*(오전|오후)\s*(\d{1,2}):(\d{2})", s or "")
+        if not m:
+            return _to_sheet_date(s)
+        h = int(m.group(5))
+        if m.group(4) == "오후" and h != 12:
+            h += 12
+        elif m.group(4) == "오전" and h == 12:
+            h = 0
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)} {h:02d}:{m.group(6)}"
+
+    def scrape(self, driver) -> List[dict]:
+        """'상담 상태'가 미확인이면서 '메모'가 0건인 행만. 표를 못 찾으면 예외(시트 보호)."""
+        end = time.time() + 20
+        got = None
+        while time.time() < end:
+            got = driver.execute_script(self._JS_TABLE)
+            if got and got[0]:
+                break
+            time.sleep(1)
+        if not got or not got[0]:
+            raise RuntimeError("상담 신청자 표를 찾지 못했습니다(화면 구조 변경?)")
+        time.sleep(1)
+        headers, rows = driver.execute_script(self._JS_TABLE)
+        norm = [re.sub(r"\s", "", h) for h in headers]
+        self.signature = {"headers": norm}
+
+        def col(*keys):
+            for i, h in enumerate(norm):
+                if any(k in h for k in keys):
+                    return i
+            return -1
+        ix = {k: col(*v) for k, v in {
+            "event": ("이벤트명",), "option": ("옵션",), "name": ("이름",),
+            "phone": ("휴대폰", "연락처"), "contact": ("희망연락",),
+            "applied": ("신청일시",), "status": ("상담상태",), "memo": ("메모",)}.items()}
+        if ix["status"] < 0 or ix["memo"] < 0:
+            raise RuntimeError(f"'상담 상태'/'메모' 열을 찾지 못했습니다 — 머리글: {headers}")
+
+        out = []
+        self.row_keys = []
+        for r in rows:
+            if len(r) <= max(ix.values()):
+                continue                            # '데이터 없음' 안내행 등
+            get = lambda k: (r[ix[k]] if ix[k] >= 0 else "").strip()
+            self.row_keys.append(f"{get('name')}|{get('applied')}")
+            status = get("status").split("\n")[0].strip()    # '미확인\n\n상태 변경'
+            memo_n = re.sub(r"\D", "", get("memo")) or "0"
+            if status != "미확인" or memo_n != "0":
+                continue
+            out.append({
+                "event": get("event"), "option": get("option"), "name": get("name"),
+                "phone": get("phone"), "contact": get("contact"),
+                "applied": self._kdate(get("applied")), "status": status,
+                "memo": get("memo"),
+            })
+        return out
+
+    def to_sheet_rows(self, items: list) -> list:
+        return [[it["event"], it["option"], it["name"], it["phone"], it["contact"],
+                 it["applied"], it["status"], it["memo"]] for it in items]
+
+    def dashboard_rows(self, items: list) -> list:
+        # [이름, 내용=이벤트명(옵션), 시각=신청일시, 연락처]
+        return [[it["name"],
+                 it["event"] + (f" ({it['option']})" if it["option"] else ""),
+                 it["applied"], it["phone"]] for it in items]
+
+    def after_write(self, ws) -> None:
+        ws.format("G3:G1000", {"numberFormat": {"type": "DATE_TIME",
+                                                "pattern": "yyyy-mm-dd hh:mm"}})
+
+    def _scrape(self, driver):
+        return []
+
+
 class AdminAuthRequired(RuntimeError):
     """카카오비즈니스 '관리자 추가인증'(인증번호) 화면에 막힘.
     메시지는 '로그인 필요 — ' 로 시작해 classify_error 가 그대로 '로그인 필요'로 분류한다."""
@@ -5602,7 +5889,7 @@ def start_heartbeat() -> threading.Event:
 
 # 대시보드에 표시할 채널 순서
 DASHBOARD_ORDER = ["gangnamunni", "babitalk", "yeosin_ticket", "naver_map",
-                   "online_consult", "online_booking", "kakaotalk"]
+                   "online_consult", "online_booking", "kakaotalk", "purpleyoung"]
 
 
 INSTA_TAB = "인스타"          # 시트 탭 이름 — IMPORTRANGE 로 채워지는 원본
@@ -6262,6 +6549,7 @@ SHEET_STATUS_TABS = [
     ("온라인상담", "온라인상담", "A1"),
     ("온라인예약", "온라인예약", "A1"),
     ("카카오톡", "카카오톡", "A1"),
+    ("퍼플영", "퍼플영", "A1"),
 ]
 
 # 마지막 업데이트가 이 시간(분)을 넘으면 '지연/중단'으로 간주
@@ -6379,6 +6667,7 @@ DASH_CHANNELS = [
     ("온라인예약", "#FF9500"),
     ("카카오톡", "#E0AC00"),
     (INSTA_NAME, "#C13584"),
+    ("퍼플영", "#7E22CE"),
 ]
 DASH_COLOR = dict(DASH_CHANNELS)
 
