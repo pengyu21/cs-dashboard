@@ -3227,7 +3227,11 @@ class GangnamUnniChannel(BaseChannel):
 class NaverMapChannel(BaseChannel):
     key, name, color = "naver_map", "네이버지도", "#03C75A"
     LOGIN_URL = "https://new.smartplace.naver.com/"
-    BOOKING_BIZ_ID = "762603"
+    # 2026-12-11 예약 단위를 1시간→30분으로 바꾸며 새 예약 업체(1528845)로 이관.
+    # 기존 업체(762603)는 '예약받기 중지'만 했고 이미 잡힌 예약이 남아 있어서,
+    # 남은 건의 CS메모 누락도 잡도록 두 업체를 다 본다. 맨 앞 = 현재 업체.
+    BOOKING_BIZ_IDS = ("1528845", "762603")
+    BOOKING_BIZ_ID = BOOKING_BIZ_IDS[0]
     # 예약 API를 같은 오리진에서 fetch 하려고 LIST_URL 을 예약목록 페이지로 둠
     LIST_URL = (f"https://partner.booking.naver.com/bizes/{BOOKING_BIZ_ID}"
                 "/booking-list-view")
@@ -3367,20 +3371,23 @@ class NaverMapChannel(BaseChannel):
                  ).strftime("%Y-%m-%dT00:00:00.000Z")
         end = (datetime.now() + timedelta(days=1)
                ).strftime("%Y-%m-%dT00:00:00.000Z")
-        api = (f"https://partner.booking.naver.com/api/businesses/"
-               f"{self.BOOKING_BIZ_ID}/bookings?bizItemTypes=STANDARD"
-               f"&bookingStatusCodes=&dateFilter=REGDATE"
-               f"&startDateTime={start}&endDateTime={end}&page=0&size=300")
-
         driver.set_script_timeout(30)
-        txt = driver.execute_async_script("""
-            const cb = arguments[arguments.length - 1];
-            fetch(arguments[0], {credentials: 'include'})
-              .then(r => r.text()).then(t => cb(t)).catch(e => cb('ERR:' + e));
-        """, api)
-        data = json.loads(txt)                 # 형식 오류/미로그인 응답이면 예외 → 시트 보호
-        if not isinstance(data, list):
-            raise RuntimeError(f"예약 API 응답이 목록이 아님: {str(data)[:120]}")
+        data = []
+        for biz in self.BOOKING_BIZ_IDS:       # 한 업체라도 실패하면 예외 → 시트 보호
+            api = (f"https://partner.booking.naver.com/api/businesses/"
+                   f"{biz}/bookings?bizItemTypes=STANDARD"
+                   f"&bookingStatusCodes=&dateFilter=REGDATE"
+                   f"&startDateTime={start}&endDateTime={end}&page=0&size=300")
+            txt = driver.execute_async_script("""
+                const cb = arguments[arguments.length - 1];
+                fetch(arguments[0], {credentials: 'include'})
+                  .then(r => r.text()).then(t => cb(t)).catch(e => cb('ERR:' + e));
+            """, api)
+            part = json.loads(txt)             # 형식 오류/미로그인 응답이면 예외
+            if not isinstance(part, list):
+                raise RuntimeError(f"예약 API({biz}) 응답이 목록이 아님: "
+                                   f"{str(part)[:120]}")
+            data += part
 
         if data:                                # 비어 있으면 이전 지문 유지
             need = ["bookingId", "regDateTime", "name", "phone", "startDate"]
