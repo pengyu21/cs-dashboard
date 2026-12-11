@@ -6384,6 +6384,7 @@ def notify_new_and_failures(detail_rows: list, failed: list,
 SIGNATURE_PATH = BASE_DIR / "page_signature.json"
 SILENT_ZERO_STRIKES = 5      # '새 행 있는데 0건' 이 몇 번 이어지면 알릴지
 SILENT_ZERO_RENOTIFY_H = 24  # 같은 채널 재알림 최소 간격(시간)
+SILENT_ZERO_KEEP = 2000      # 채널별로 기억할 행 지문 수(목록 전체보다 커야 함)
 
 
 def _console_safe(text: str) -> str:
@@ -6489,7 +6490,10 @@ def check_silent_zero(results: list) -> None:
         rec = zero.get(ch.key) or {}
         prev = set(rec.get("rows") or [])
         fresh = [k for k in keys if k not in prev]
-        rec["rows"] = keys[:60]
+        # 지문은 '전부' 기억해야 한다. 예전엔 앞 60개만 저장해서, 목록이 60건을
+        # 넘는 채널(네이버지도 = 90일치 예약 수백 건)은 61번째부터가 매번 '새 행'
+        # 으로 보였다 → 상담이 없어도 사이클마다 strike 가 쌓여 하루 한 번 헛알림.
+        rec["rows"] = keys[:SILENT_ZERO_KEEP]
         if items:                           # 한 건이라도 잡았으면 정상 — 초기화
             rec["strikes"] = 0
         elif prev and fresh:                # 새 행이 들어왔는데 0건

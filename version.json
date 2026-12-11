@@ -1,10 +1,10 @@
 {
-  "version": "1.0.54",
-  "notes": "퍼플영 로그인 인증 텔레그램 카드",
+  "version": "1.0.55",
+  "notes": "네이버지도 신규0건 헛알림 수정",
   "files": [
     {
       "name": "total.py",
-      "sha256": "33e5e2a96f319c87d40563be586a617a9d0b6a6ee494e0ee611788ba086fbad6"
+      "sha256": "18dfc75a466c41ce5a960c83155d75489e9715402bf72517e4b815bc62404133"
     },
     {
       "name": "runner.py",
