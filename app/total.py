@@ -4379,16 +4379,23 @@ class KakaoTalkChannel(BaseChannel):
     # (_resolve_admin_auth):
     #   1) 이 화면을 처음 만나면 '인증번호 보내기'를 자동으로 누르고 텔레그램에 알림
     #   2) 번호는 둘 중 먼저 오는 것으로 입력한다
-    #      · 휴대폰 자동전달: 매크로드로이드가 카톡 알림 → 웹앱 → 시트 '카카오인증' A1
+    #      · 휴대폰 자동전달: Automate 앱이 카톡 알림 → 웹앱 → 시트 '카카오인증' A1
     #      · 텔레그램: 사람이 알림에 '답장'으로 번호를 보냄
-    #   3) ADMIN_AUTH_WAIT 안에 안 오면 포기 → ADMIN_AUTH_AUTO_GAP_MIN 뒤 자동 재시도
-    #      (최대 ADMIN_AUTH_AUTO_MAX 번), 그 뒤로는 텔레그램 /kakao 가 와야 다시 발송
+    #   3) ADMIN_AUTH_WAIT 안에 안 오면 포기 → 처음 ADMIN_AUTH_AUTO_MAX 번은
+    #      ADMIN_AUTH_AUTO_GAP_MIN 간격, 그 뒤로는 ADMIN_AUTH_SLOW_GAP_MIN 간격으로
+    #      풀릴 때까지 계속 자동 재시도. 텔레그램 /kakao 는 간격과 상관없이 바로 발송.
+    # ⚠️ 2026-12-11 사고: 휴대폰 자동전달 앱이 멈춘 채 저녁에 막혀 3회 만에 자동 시도를
+    #    접었고, 다음 날 아침 사람이 직접 풀 때까지 12시간 넘게 수집이 멈췄다.
+    #    → 멈추지 않고 1시간마다 다시 시도하고(앱이 살아나면 그때 풀림),
+    #      자동전달이 안 오면 90초 만에 팀원에게 할 일을 알린다.
     ADMIN_AUTH_TEXT = "관리자 추가인증"
     ADMIN_AUTH_WAIT = 300           # 번호 답장을 기다리는 최대 시간(초). 이동안 다른 채널 수집은 멈춘다
-    # 휴대폰 자동전달이 있으면 사람 없이도 풀리므로 몇 번은 저절로 다시 시도한다.
-    # 그래도 안 풀리면 멈추고 /kakao 를 기다린다(밤새 인증번호가 쌓이지 않게).
-    ADMIN_AUTH_AUTO_MAX = 3         # 한 번 막힌 동안 자동 발송 최대 횟수
-    ADMIN_AUTH_AUTO_GAP_MIN = 20    # 자동 발송 사이 최소 간격(분)
+    ADMIN_AUTH_AUTO_MAX = 3         # 짧은 간격으로 자동 발송할 횟수
+    ADMIN_AUTH_AUTO_GAP_MIN = 15    # 그 사이 간격(분)
+    ADMIN_AUTH_SLOW_GAP_MIN = 60    # 그 뒤로 계속 자동 발송하는 간격(분)
+    # 자동전달은 보통 발송 몇 초 뒤 온다 → 이만큼 지나도 안 오면 '자동전달 고장'으로 보고
+    # 팀원 대응 알림을 보낸다(한 번 막힌 동안 한 번만).
+    ADMIN_AUTH_RELAY_ALERT_SEC = 90
     _AUTH_SEND_WORDS = ("보내기", "받기", "요청", "발송", "전송")
     _AUTH_OK_WORDS = ("확인", "인증하기", "인증완료", "완료", "다음", "인증")
     # 세션 만료 시 뜨는 '로그인할 카카오계정 선택'(간편로그인) 목록의 계정 항목
@@ -4721,7 +4728,18 @@ return out;
                 + "</code>") if lines else ""
 
     def _auth_attempts(self) -> str:
-        return f"자동 시도 {self._auth_auto_n}/{self.ADMIN_AUTH_AUTO_MAX}회"
+        return f"자동 시도 {self._auth_auto_n}회째"
+
+    def _auth_gap_min(self) -> int:
+        """다음 자동 발송까지 간격(분): 처음 몇 번은 짧게, 그 뒤로는 길게(멈추지 않음)."""
+        return (self.ADMIN_AUTH_AUTO_GAP_MIN if self._auth_auto_n < self.ADMIN_AUTH_AUTO_MAX
+                else self.ADMIN_AUTH_SLOW_GAP_MIN)
+
+    # 팀원 누구나 할 수 있는 대응 방법(카드·자동전달 고장 알림에 같이 붙인다)
+    _TEAM_GUIDE = ("<b>👥 팀원 대응 방법</b>\n"
+                   "① 카카오 인증 휴대폰 주인에게 '카카오비즈니스 인증번호'를 받는다\n"
+                   "② 그 6자리 번호를 <b>이 메시지에 답장</b>으로 보낸다\n"
+                   "③ 번호가 오래됐거나 시간이 지났으면 /kakao 로 새 번호를 요청한 뒤 ①부터")
 
     # ── 텔레그램 인증 알림 한 장 ───────────────────────────────
     # '필요' 알림 하나만 보내고, 그 메시지를 고쳐 가며 발송 → 번호 수신 → 완료를 이어 적는다.
@@ -4732,9 +4750,9 @@ return out;
         body = "\n".join(steps)
         if guide:
             wait_min = self.ADMIN_AUTH_WAIT // 60
-            body += ("\n\n휴대폰 자동전달이 켜져 있으면 곧 자동으로 처리됩니다.\n"
-                     f"안 되면 받은 번호를 <b>이 메시지에 답장</b>으로 보내 주세요 ({wait_min}분 안).\n"
-                     f"번호를 다시 받으려면 /kakao · {self._auth_attempts()}")
+            body += ("\n\n휴대폰 자동전달(Automate 앱)이 켜져 있으면 1분 안에 자동으로 처리됩니다.\n"
+                     f"안 되면 아래처럼 해 주세요 ({wait_min}분 안 · {self._auth_attempts()})\n\n"
+                     + self._TEAM_GUIDE)
         return head + "\n\n" + body + (f"\n\n{tail}" if tail else "") + _collector_footer()
 
     def _auth_step(self, icon: str, text: str) -> None:
@@ -4770,8 +4788,9 @@ return out;
             self._auth_back_main(driver)
 
     def _resolve_admin_auth_inner(self, driver) -> bool:
-        """같은 '막힘' 동안 자동 발송은 ADMIN_AUTH_AUTO_MAX 번까지(간격 AUTO_GAP_MIN).
-        그 뒤로는 텔레그램에서 /kakao 가 와야(이 채널을 도는 매 사이클에 확인) 다시 발송한다."""
+        """같은 '막힘' 동안 처음 ADMIN_AUTH_AUTO_MAX 번은 AUTO_GAP_MIN 간격, 그 뒤로는
+        SLOW_GAP_MIN 간격으로 풀릴 때까지 계속 자동 발송한다.
+        텔레그램 /kakao 가 오면(이 채널을 도는 매 사이클에 확인) 간격과 상관없이 바로 발송한다."""
         self._auth_hit = True
         if not telegram_enabled():
             return False
@@ -4780,12 +4799,12 @@ return out;
             self._auth_since = now                  # 이번 '막힘'이 시작된 시각
             self._auth_auto_n = 0                   # 이번 막힘에서 자동 발송한 횟수
             self._auth_last_send = 0.0
-            self._auth_gave_up = False              # '자동 시도 소진' 알림을 보냈는지
+            self._auth_relay_warned = False         # '자동전달 안 옴' 팀원 알림을 보냈는지
             self._auth_log = []
             telegram_auth_replies(now)              # 쌓여 있던 옛 메시지는 버린다
             self._alog("추가인증 화면 감지")
-        auto_ok = (self._auth_auto_n < self.ADMIN_AUTH_AUTO_MAX and
-                   now - self._auth_last_send >= self.ADMIN_AUTH_AUTO_GAP_MIN * 60)
+        # 멈추지 않는다 — 처음 몇 번은 짧은 간격, 그 뒤로는 긴 간격으로 계속 자동 발송
+        auto_ok = now - self._auth_last_send >= self._auth_gap_min() * 60
         if not auto_ok:
             wants = [k for k, _ in telegram_auth_replies(self._auth_since) if k == "resend"]
             if not wants:
@@ -4793,8 +4812,10 @@ return out;
             self._alog("텔레그램 /kakao 요청 받음")
         else:
             self._auth_auto_n += 1
-            self._alog(f"자동 시도 {self._auth_auto_n}/{self.ADMIN_AUTH_AUTO_MAX}회째 시작")
+            self._alog(f"자동 시도 {self._auth_auto_n}회째 시작")
         self._auth_last_send = now
+        # 진행 기록은 최근 시도 위주로만(밤새 쌓여 알림이 길어지지 않게)
+        self._auth_log = self._auth_log[-12:]
 
         if not self._click_send(driver):
             self._alog("'인증번호 발송' 버튼 못 찾음")
@@ -4829,6 +4850,9 @@ return out;
                         end = sent_at + self.ADMIN_AUTH_WAIT
                     else:
                         self._alog("재발송 버튼 못 찾음")
+                        self._auth_report(driver, "⚠️ <b>카카오 추가인증</b> — /kakao 를 받았지만 "
+                                                  "'인증번호 발송' 버튼을 찾지 못했습니다."
+                                                  + self._alog_text())
                     continue
                 took = int(time.monotonic() - sent_at)
                 self._alog(f"번호 수신({src}, 발송 {took}초 뒤) → 입력")
@@ -4857,20 +4881,34 @@ return out;
                 self._auth_card_update(guide=False, tail="✅ <b>인증 완료</b> — 수집을 계속합니다")
                 self._auth_since = 0
                 return True
+            # 자동전달은 보통 몇 초 안에 온다 → 90초가 지나도 안 오면 휴대폰 앱 고장으로 보고
+            # 팀원에게 바로 알린다(소리 나는 새 메시지 · 막힌 동안 한 번만).
+            if (not self._auth_relay_warned
+                    and time.monotonic() - sent_at >= self.ADMIN_AUTH_RELAY_ALERT_SEC):
+                self._auth_relay_warned = True
+                self._alog("휴대폰 자동전달이 안 옴 → 팀원 대응 알림")
+                self._auth_step("📵", "휴대폰 자동전달이 오지 않음")
+                self._auth_card_update(guide=True)
+                left_min = max(1, int(end - time.monotonic()) // 60)
+                send_telegram("📵 <b>카카오 인증번호 자동전달이 오지 않습니다</b>\n"
+                              "인증 휴대폰의 Automate 앱이 멈췄을 수 있습니다 "
+                              "(휴대폰 전원·인터넷·Automate 실행 중인지 확인).\n"
+                              f"그동안 카카오톡·카카오 예약 수집이 멈춰 있습니다. "
+                              f"약 {left_min}분 안에 아래처럼 해 주세요.\n\n"
+                              + self._TEAM_GUIDE.replace("이 메시지에 답장",
+                                                         "위 🔐 인증 알림에 답장")
+                              + _collector_footer())
         self._alog(f"{wait_min}분 동안 번호가 안 옴 → 대기 중단")
-        if self._auth_auto_n < self.ADMIN_AUTH_AUTO_MAX:
-            nxt = time.strftime("%H:%M", time.localtime(
-                self._auth_last_send + self.ADMIN_AUTH_AUTO_GAP_MIN * 60))
-            send_telegram(f"⏰ {wait_min}분 동안 인증번호가 안 와서 카카오 인증을 멈췄습니다.\n"
-                          f"{nxt}쯤 자동으로 다시 시도합니다 ({self._auth_attempts()}). "
-                          "바로 하려면 /kakao" + self._alog_text())
-        elif not self._auth_gave_up:
-            self._auth_gave_up = True
-            send_telegram(f"🛑 <b>카카오 추가인증 자동 시도 {self.ADMIN_AUTH_AUTO_MAX}회 모두 실패</b>\n"
-                          "더 이상 자동으로 시도하지 않습니다. 휴대폰 매크로(전원·인터넷·"
-                          "매크로드로이드 켜짐)를 확인한 뒤 /kakao 를 보내 주세요.\n"
-                          "그 전까지 카카오톡·카카오 예약 수집은 멈춰 있습니다."
-                          + self._alog_text() + _collector_footer())
+        # 새 메시지를 또 보내지 않고 카드에 이어 적는다(밤새 알림이 쌓이지 않게).
+        # 다음 자동 시도 때 새 카드가 소리와 함께 다시 온다.
+        nxt = time.strftime("%H:%M", time.localtime(
+            self._auth_last_send + self._auth_gap_min() * 60))
+        self._auth_step("⏰", f"{wait_min}분 동안 번호가 안 와서 멈춤")
+        self._auth_card_update(
+            guide=False,
+            tail=(f"⏸ <b>{nxt}쯤 자동으로 다시 시도합니다</b> ({self._auth_attempts()} 끝). "
+                  "그 전까지 카카오톡·카카오 예약 수집은 멈춰 있습니다.\n"
+                  "바로 하려면 /kakao 를 보낸 뒤 새 인증 알림에 번호를 답장해 주세요."))
         return False
 
     def is_logged_in(self, driver) -> bool:
@@ -5190,18 +5228,23 @@ return out;
     def scrape(self, driver) -> List[dict]:
         """추가인증에 막히면 텔레그램으로 풀고 한 번 더 읽는다."""
         self._auth_hit = False
+        done = False
         try:
             try:
-                return self._scrape_chats(driver)
+                out = self._scrape_chats(driver)
             except AdminAuthRequired:
                 if not self._resolve_admin_auth(driver, "카카오톡 채팅"):
                     raise
                 load_page(driver, self.LIST_URL, label=self.name)
-                return self._scrape_chats(driver)
+                out = self._scrape_chats(driver)
+            done = True
+            return out
         finally:
-            # 이번 사이클에 추가인증을 한 번도 안 만났으면 '막힘' 상태 해제
-            # → 다음에 또 막히면 다시 자동 발송부터 시작
-            if not self._auth_hit:
+            # 채팅 목록을 실제로 읽었고, 이번 사이클에 추가인증을 한 번도 안 만났을 때만
+            # '막힘' 상태 해제 → 다음에 또 막히면 다시 자동 발송부터 시작.
+            # ⚠️ 예전엔 다른 오류(브라우저 끊김 등)로 끝난 사이클에도 해제돼
+            #    시도 횟수가 1회째부터 다시 세어졌다(2026-12-11 19:45 → 19:55).
+            if done and not self._auth_hit:
                 if getattr(self, "_auth_since", 0):
                     # 막혀 있다가 이번엔 추가인증 화면이 안 나옴 = 누군가 직접 풀었음
                     self._alog("추가인증 화면이 사라짐(직접 처리된 것으로 보임)")
@@ -6329,6 +6372,10 @@ def notify_new_and_failures(detail_rows: list, failed: list,
     # ── 수집 실패(재알림 간격 적용) ──
     if not fresh:
         for ch_name, reason in failed:
+            # 카카오 관리자 추가인증은 🔐 인증 카드가 따로 알린다 → 같은 일로 한 시간마다
+            # '수집 실패'가 또 오지 않게 뺀다(복구 알림도 인증 카드가 맡는다).
+            if "AdminAuthRequired" in reason:
+                continue
             rec = _fail_rec(state["fail"].get(ch_name))
             if now - rec["last"] >= TELEGRAM_FAIL_RENOTIFY_MIN * 60:
                 if send_telegram(f"⚠️ <b>{ch_name} 수집 실패</b>\n{_esc_html(reason)}"
@@ -6536,6 +6583,11 @@ def check_scrape_breaks(results: list) -> None:
     brk, now = state.setdefault("brk", {}), time.time()
     for ch, items in results:
         rec = brk.get(ch.key) or {}
+        # 관리자 추가인증에 막힌 건 화면 개편이 아니다(🔐 인증 카드가 따로 알린다)
+        # → 예전엔 이것도 세어져 '화면 구조 변경 의심'이 잘못 울렸다.
+        auth_block = isinstance(items, CollectError) and "AdminAuthRequired" in items.detail
+        if auth_block:
+            continue                            # 기록은 그대로 두고 세지도 알리지도 않는다
         if not (isinstance(items, CollectError) and getattr(ch, "scrape_broke", False)):
             if rec.get("notified"):             # 알렸던 채널이 풀렸으면 한 번 알림
                 send_telegram(f"✅ <b>{_esc_html(ch.name)} 목록 화면 정상화</b>\n"
