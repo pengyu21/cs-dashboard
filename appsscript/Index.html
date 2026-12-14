@@ -247,6 +247,10 @@
       font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums;
     }
     .tile .bal .b { font-weight: 700; color: var(--text); }
+    /* 잔액이 두 개인 채널(여신티켓 상담·애드) — 한 줄씩, 0원은 흐리게 */
+    .tile .bal .bl { display: block; white-space: nowrap; }
+    .tile .bal .bl + .bl { margin-top: 3px; }
+    .tile .bal .bl.zero, .tile .bal .bl.zero .b { color: var(--text-3); font-weight: 600; }
     .tile .bal .note { display: block; color: var(--text-3); font-size: 11px; margin-top: 2px; }
     /* ── 금일 현황(다른 문서 TODAY 시트 A3:J6) ────────────────────────
        시트를 표 그대로 옮기면 병합 폭 때문에 칸이 들쭉날쭉해진다.
@@ -1632,8 +1636,19 @@
         const num = failed ? 0 : parseInt(c.count);
         const active = num > 0;
         // 실패 시 note 는 예외 원문이라 잔액 밑에 붙이지 않고 타일 툴팁으로 뺀다
+        // 잔액이 여러 개면(여신티켓: '상담 340,000원 / 애드 0원') 줄을 나눠
+        // 다른 카드의 '잔액 OOO원' 과 같은 모양으로 '상담 OOO원 / 애드 OOO원' 두 줄로 보여준다.
+        // (카드 폭이 좁아 '잔액' 글자는 빼고, 마우스를 올리면 '잔여 상담포인트' 처럼 원래 이름이 뜬다)
+        const balParts = String(c.balance || "").split(" / ")
+          .map(x => x.trim().match(/^(\S+)\s+(\d[\d,]*\s*원)$/));
+        const balMulti = c.balance && balParts.every(Boolean);
+        const balBody = balMulti
+          ? balParts.map(m => '<span class="bl' + (/^0\s*원$/.test(m[2]) ? ' zero' : '') +
+              '" title="잔여 ' + esc(m[1]) + '포인트">' +
+              esc(m[1]) + ' <span class="b">' + esc(m[2]) + '</span></span>').join("")
+          : '잔액 <span class="b">' + esc(c.balance) + '</span>';
         const bal = c.balance
-          ? '<div class="bal">잔액 <span class="b">' + esc(c.balance) + '</span>' +
+          ? '<div class="bal">' + balBody +
             (c.note && !failed ? '<span class="note">' + esc(c.note) + '</span>' : '') + '</div>'
           : '';
         // 종류가 섞인 채널(강남언니 = 상담 + Q&A)은 합계 대신 내역으로 보여준다
