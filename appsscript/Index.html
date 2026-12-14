@@ -247,10 +247,9 @@
       font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums;
     }
     .tile .bal .b { font-weight: 700; color: var(--text); }
-    /* 잔액이 두 개인 채널(여신티켓 상담·애드) — 한 줄씩, 0원은 흐리게 */
+    /* 잔액이 두 개인 채널(여신티켓 상담·애드) — 한 줄씩, 글씨는 다른 카드 잔액과 같게 */
     .tile .bal .bl { display: block; white-space: nowrap; }
     .tile .bal .bl + .bl { margin-top: 3px; }
-    .tile .bal .bl.zero, .tile .bal .bl.zero .b { color: var(--text-3); font-weight: 600; }
     .tile .bal .note { display: block; color: var(--text-3); font-size: 11px; margin-top: 2px; }
     /* ── 금일 현황(다른 문서 TODAY 시트 A3:J6) ────────────────────────
        시트를 표 그대로 옮기면 병합 폭 때문에 칸이 들쭉날쭉해진다.
@@ -1643,8 +1642,7 @@
           .map(x => x.trim().match(/^(\S+)\s+(\d[\d,]*\s*원)$/));
         const balMulti = c.balance && balParts.every(Boolean);
         const balBody = balMulti
-          ? balParts.map(m => '<span class="bl' + (/^0\s*원$/.test(m[2]) ? ' zero' : '') +
-              '" title="잔여 ' + esc(m[1]) + '포인트">' +
+          ? balParts.map(m => '<span class="bl" title="잔여 ' + esc(m[1]) + '포인트">' +
               esc(m[1]) + ' <span class="b">' + esc(m[2]) + '</span></span>').join("")
           : '잔액 <span class="b">' + esc(c.balance) + '</span>';
         const bal = c.balance
