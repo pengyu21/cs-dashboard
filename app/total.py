@@ -3514,10 +3514,13 @@ class YeosinTicketChannel(BaseChannel):
     GRID_WAIT_SEC = 20          # 목록(React)이 그려질 때까지 기다리는 시간
     PAGE_SIZE_SELECT = "select.ys-form-select-base"   # 한 페이지 표시 건수
     PAGE_SIZE = "200"           # 선택 가능한 최대값(10·20·30·40·50·100·200)
-    # 잔액(잔여 상담포인트)은 상담 목록과 다른 화면에 있다 → 수집을 끝낸 뒤 이동.
-    BALANCE_URL = ("https://plus.yeoshin.co.kr/advertiseManagement"
-                   "/advertisements/status")
-    BALANCE_LABEL = "잔여 상담포인트"     # 같은 줄의 '잔여 애드포인트'와 구분
+    # 잔액은 상담 목록과 다른 화면에 있다 → 수집을 끝낸 뒤 이동.
+    # 잔여 상담포인트(CPA)·잔여 애드포인트(CPM) 두 개를 읽어
+    # E1 에 '상담 340,000원 / 애드 0원' 으로 쓴다(대시보드 카드가 두 줄로 나눠 보여줌).
+    # 광고 관리 화면을 먼저 보고, 못 찾으면 예전 현황 화면에서 한 번 더 찾는다.
+    BALANCE_URLS = ("https://plus.yeoshin.co.kr/advertiseManagement/advertisements/management",
+                    "https://plus.yeoshin.co.kr/advertiseManagement/advertisements/status")
+    BALANCE_LABELS = (("상담", "잔여 상담포인트"), ("애드", "잔여 애드포인트"))
 
     @staticmethod
     def _flat(el) -> str:
@@ -3732,35 +3735,51 @@ class YeosinTicketChannel(BaseChannel):
         return out
 
     def _read_balance(self, driver) -> None:
-        """'광고 관리ㆍ분석' 화면의 잔여 상담포인트 → header_cells['E1'].
+        """'광고 관리' 화면의 잔여 상담포인트·잔여 애드포인트 → header_cells['E1'].
 
-        E1 은 채널 탭의 잔액 칸이자 대시보드 '잔액' 열로 나가는 값이다
-        (강남언니·바비톡과 같은 방식).
+        E1 은 채널 탭의 잔액 칸이자 대시보드 '잔액' 열로 나가는 값이다.
+        두 값을 '상담 340,000원 / 애드 0원' 한 칸에 담는다 — 대시보드(Index.html)가
+        ' / ' 로 나눠 카드에 두 줄로 보여준다. 상담포인트를 못 읽으면 쓰지 않는다
+        (이전 값 유지). 애드포인트만 못 읽으면 상담포인트만 쓴다.
         ※ 상담 목록과 다른 페이지라 여기서 화면을 옮긴다. 다음 사이클에
           BrowserHub 가 LIST_URL 로 다시 열어주므로 되돌릴 필요는 없다.
         """
-        from selenium.webdriver.common.by import By
         from selenium.webdriver.support.ui import WebDriverWait
 
-        load_page(driver, self.BALANCE_URL, label=self.name)
-        self.dismiss_popups(driver)
+        # 라벨 글자('잔여 상담포인트')가 있는 요소 뒤로 처음 나오는 'n원' 이 그 값.
+        # 화면마다 태그 구조가 조금씩 달라(div+p / 버튼이 옆에 붙은 모양) 구조 대신 순서로 찾는다.
+        js = """
+        const labels = arguments[0], out = {};
+        const all = Array.from(document.querySelectorAll('body *'));
+        for (const lab of labels) {
+          const i = all.findIndex(e => Array.from(e.childNodes).some(
+            n => n.nodeType === 3 && n.textContent.trim().indexOf(lab) === 0));
+          if (i < 0) continue;
+          for (let j = i + 1; j < Math.min(all.length, i + 40); j++) {
+            const t = (all[j].textContent || '').trim();
+            if (/^[0-9][0-9,]*\\s*원$/.test(t)) { out[lab] = t.replace(/\\s+/g, ''); break; }
+          }
+        }
+        return out;"""
+        labels = [lab for _, lab in self.BALANCE_LABELS]
+        main_label = self.BALANCE_LABELS[0][1]
 
-        def _bal(d):
-            # 화면 구조: <div>잔여 상담포인트<a>상세 내역</a></div><p>725,000원</p>
-            # 바로 옆에 '잔여 애드포인트'(0원)가 같은 모양으로 있어서 라벨로 가른다.
-            for lab in d.find_elements(
-                    By.XPATH,
-                    "//div[starts-with(normalize-space(.), '%s')]" % self.BALANCE_LABEL):
-                for el in lab.find_elements(By.XPATH, "following-sibling::p"):
-                    m = re.search(r"[\d][\d,]*\s*원",
-                                  el.get_attribute("textContent") or "")
-                    if m:
-                        return m.group(0).strip()
-            return None
+        found = {}
+        for url in self.BALANCE_URLS:
+            load_page(driver, url, label=self.name)
+            self.dismiss_popups(driver)
+            try:
+                found = WebDriverWait(driver, 15).until(
+                    lambda d: (lambda r: r if r and r.get(main_label) else None)(
+                        d.execute_script(js, labels)))
+            except Exception:
+                found = {}
+            if found.get(main_label):
+                break
 
-        v = WebDriverWait(driver, 15).until(_bal)
-        if v:
-            self.header_cells["E1"] = v
+        parts = [f"{short} {found[lab]}" for short, lab in self.BALANCE_LABELS if found.get(lab)]
+        if found.get(main_label):
+            self.header_cells["E1"] = " / ".join(parts)
 
     def to_sheet_rows(self, items: list) -> list:
         cols = self.SHEET_COLS
