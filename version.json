@@ -1,10 +1,10 @@
 {
-  "version": "1.0.59",
-  "notes": "여신티켓 잔여 상담포인트·애드포인트 2개 수집(광고 관리 화면)",
+  "version": "1.0.60",
+  "notes": "카카오 채팅 인증 직후 예약 인증이 1분 제한에 걸리면 넘어가지 않고 기다렸다 이어서 인증",
   "files": [
     {
       "name": "total.py",
-      "sha256": "09755b276f3c2cc3185cded1a6f97a9cc8b33b01eeb7ba2cfdbad5083632ec2c"
+      "sha256": "2adf53e3b60b0a080daf8dbc713f72835b65a03ac2606c06947fa9e0ca2af732"
     },
     {
       "name": "runner.py",

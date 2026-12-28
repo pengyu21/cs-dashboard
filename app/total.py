@@ -4786,6 +4786,16 @@ return out;
                     "다시 요청해 주세요")
         return ""
 
+    def _auth_gap_left(self) -> float:
+        """발송 최소 간격(1분)까지 남은 초. 지났으면 0."""
+        last = max(getattr(self, "_auth_sends", None) or [0])
+        return max(0.0, self.ADMIN_AUTH_MIN_GAP_SEC - (time.time() - last))
+
+    def _auth_stopped(self) -> str:
+        """지금 멈춰 있는 수집 이름. 예약에서 막힌 것이면 채팅은 이미 읽은 뒤다."""
+        return ("카카오 예약" if getattr(self, "_auth_where", "") == "카카오 예약"
+                else "카카오톡·카카오 예약")
+
     def _auth_click_send(self, driver) -> str:
         """안전장치를 거쳐 '인증번호 발송'을 누른다. '' = 보냄, 그 밖엔 못 보낸 이유."""
         why = self._auth_send_block()
@@ -4871,7 +4881,18 @@ return out;
             if not wants:
                 return False
             self._alog("텔레그램 /kakao 요청 받음")
-        # 발송 한도·최소 간격(안전장치)에 걸리면 보내지 않는다.
+        # 채팅 인증 직후 예약도 인증을 요구하면 최소 간격(1분)에 걸린다. 예전엔 여기서 포기하고
+        # 다음 채널로 넘어가 예약이 15분 멈췄다(2026-12-28) → 남은 시간만 기다렸다 이어서 보낸다.
+        left = self._auth_gap_left()
+        if left > 0 and self._auth_sends_24h() < self.ADMIN_AUTH_DAY_MAX:
+            self._alog(f"방금 번호를 보내서 {int(left) + 1}초 기다린 뒤 발송")
+            time.sleep(left + 1)
+            if not self._at_admin_auth(driver):     # 기다리는 사이 풀렸음
+                self._alog("기다리는 사이 화면이 넘어감")
+                self._auth_since = 0
+                return True
+            now = time.time()
+        # 24시간 발송 한도(안전장치)에 걸리면 보내지 않는다.
         blocked = self._auth_send_block()
         if blocked:
             if not auto_ok:                         # /kakao 에는 이유를 답해 준다
@@ -4880,7 +4901,7 @@ return out;
                 self._auth_cap_warned = True        # 자동 시도는 한 번만 알린다
                 send_telegram(f"⛔ <b>카카오 인증번호 자동 발송을 잠시 멈춥니다</b>\n{blocked}.\n"
                               "카카오 계정이 잠기지 않게 하는 안전장치입니다. "
-                              "그 전까지 카카오톡·카카오 예약 수집은 멈춰 있습니다."
+                              f"그 전까지 {self._auth_stopped()} 수집은 멈춰 있습니다."
                               + _collector_footer())
             self._auth_last_send = now              # 매 사이클 다시 검사하지 않게
             return False
@@ -4981,7 +5002,7 @@ return out;
                 send_telegram("📵 <b>카카오 인증번호 자동전달이 오지 않습니다</b>\n"
                               "인증 휴대폰의 Automate 앱이 멈췄을 수 있습니다 "
                               "(휴대폰 전원·인터넷·Automate 실행 중인지 확인).\n"
-                              f"그동안 카카오톡·카카오 예약 수집이 멈춰 있습니다. "
+                              f"그동안 {self._auth_stopped()} 수집이 멈춰 있습니다. "
                               f"약 {left_min}분 안에 아래처럼 해 주세요.\n\n"
                               + self._TEAM_GUIDE.replace("이 메시지에 답장",
                                                          "위 🔐 인증 알림에 답장")
@@ -4995,7 +5016,7 @@ return out;
         self._auth_card_update(
             guide=False,
             tail=(f"⏸ <b>{nxt}쯤 자동으로 다시 시도합니다</b> ({self._auth_attempts()} 끝). "
-                  "그 전까지 카카오톡·카카오 예약 수집은 멈춰 있습니다.\n"
+                  f"그 전까지 {self._auth_stopped()} 수집은 멈춰 있습니다.\n"
                   "바로 하려면 /kakao 를 보낸 뒤 새 인증 알림에 번호를 답장해 주세요."))
         return False
 
