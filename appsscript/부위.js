@@ -2,7 +2,7 @@
  * 부위 분포 — 날짜별·부위별 초진 건수.
  *   카톡   : TODAY 문서 '카톡' 시트(지난 기록도 다 있음) — 실시간으로 바로 센다.
  *   초진콜 : 이번 달 = TODAY 문서 '초진콜' 시트(실시간)
- *            지난 달 = 드라이브 연도 폴더(CHOJIN_FOLDERS)의 'N월 전화내역' 탭(현재 L열 '부위').
+ *            지난 달 = 드라이브 연도 폴더(chojinFolderId_)의 'N월 전화내역' 탭(현재 L열 '부위').
  *                      화면에서 그 달을 처음 열 때 한 번 읽어 '초진부위' 시트에 저장하고, 다음부터는 저장값을 쓴다.
  *   부위 열 = 머리글(앞 6줄)에 '부위'가 들어간 칸. TODAY '초진콜' 은 못 찾으면 I열.
  *   행 조건: TODAY 초진콜은 F 에 '진'(CALL_SPEC = C4·유입 채널과 같음), 카톡은 G 채워짐 / 드라이브: '상담예약' 채워짐.
@@ -80,7 +80,7 @@ function partDone_() {
 /** 드라이브에서 한 달 읽기 → { 'yyyy-MM-dd': { 부위: 건수 } }. 그 달 탭이 없으면 null */
 function drivePartsMonth_(ym) {
   const y = ym.slice(0, 4), m = +ym.slice(5);
-  const folderId = CHOJIN_FOLDERS[y];
+  const folderId = chojinFolderId_(y);
   if (!folderId) return null;
   const nameRe = new RegExp("(^|[^0-9])" + m + "\\s*월");          // 'CS 전화내역 - 26년 10월'
   const tabRe = new RegExp("^\\s*" + m + "\\s*월\\s*전화\\s*내역");  // '10월 전화내역'

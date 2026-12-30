@@ -59,14 +59,20 @@ function callSwapFormula_(formula, id, tab) {
   });
 }
 
+/** 이름이 '2027'(또는 '2027년')인 연도 폴더. 없으면 null. 통계(초진분석.js)도 같이 쓴다 */
+function findYearFolder_(y) {
+  const re = new RegExp("^\\s*" + y + "\\s*년?\\s*$");
+  const it = DriveApp.getFolderById(CALLSWAP_ROOT).getFolders();
+  while (it.hasNext()) {
+    const f = it.next();
+    if (re.test(f.getName())) return f;
+  }
+  return null;
+}
+
 /** 그 달 파일과 탭 → { id, name, tab }. 하나로 정해지지 않으면 오류 */
 function findCallSheet_(y, m) {
-  const folders = DriveApp.getFolderById(CALLSWAP_ROOT).getFolders();
-  let folder = null;
-  while (folders.hasNext()) {
-    const f = folders.next();
-    if (new RegExp("^\\s*" + y + "\\s*년?\\s*$").test(f.getName())) { folder = f; break; }
-  }
+  const folder = findYearFolder_(y);
   if (!folder) throw new Error("드라이브에 '" + y + "' 폴더가 없습니다");
 
   const hits = [], it = folder.getFiles();

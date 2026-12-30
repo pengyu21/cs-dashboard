@@ -141,7 +141,7 @@ function gapDone_() {
 /** 드라이브에서 한 달 → [[예약일, 채널, 상담일]]. 그 달 탭이 없으면 null */
 function gapDriveMonth_(ym) {
   const y = ym.slice(0, 4), m = +ym.slice(5);
-  const folderId = CHOJIN_FOLDERS[y];
+  const folderId = chojinFolderId_(y);
   if (!folderId) return null;
   const nameRe = new RegExp("(^|[^0-9])" + m + "\\s*월");
   const tabRe = new RegExp("^\\s*" + m + "\\s*월\\s*전화\\s*내역");
