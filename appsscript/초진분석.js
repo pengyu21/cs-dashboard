@@ -12,7 +12,8 @@
  *   6분 실행 제한에 걸리면 1분 뒤 스스로 이어서 돈다(실행 로그·초진기록 E1 로 진행 확인).
  */
 const CHOJIN_FOLDERS = {
-  "2026": "YOUR_GOOGLE_ID"
+  "2026": "YOUR_GOOGLE_ID",
+  "2027": "YOUR_GOOGLE_ID"
   // "2025": "폴더ID",
   // "2024": "폴더ID",
 };
