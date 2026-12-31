@@ -157,3 +157,20 @@ function STOP_초진콜교체() {
     if (t.getHandlerFunction() === "swapChojinCall") ScriptApp.deleteTrigger(t);
   });
 }
+
+/** 시험용: 교체 알림이 가는 텔레그램 방에 테스트 알림 1건을 보내고 방 이름을 실행 로그에 찍는다(메일은 안 보냄) */
+function TEST_초진콜알림() {
+  const p = PropertiesService.getScriptProperties();
+  const token = (p.getProperty("TELEGRAM_TOKEN") || "").trim(), chat = (p.getProperty("TELEGRAM_CHAT_ID") || "").trim();
+  if (!token || !chat) { Logger.log("스크립트 속성 TELEGRAM_TOKEN / TELEGRAM_CHAT_ID 가 없습니다"); return; }
+  const call = function (method, payload) {
+    const res = UrlFetchApp.fetch("https://api.telegram.org/bot" + token + "/" + method,
+      { method: "post", muteHttpExceptions: true, payload: payload });
+    return JSON.parse(res.getContentText());
+  };
+  const room = call("getChat", { chat_id: chat });
+  Logger.log("채팅방: " + (room.ok ? room.result.title || room.result.first_name : room.description));
+  const sent = call("sendMessage", { chat_id: chat,
+    text: "🔔 [CS대시보드] 테스트 알림\n\n초진콜 시트 자동 교체 알림이 이 방으로 옵니다.\n매달 1일 오전 7시쯤 교체 결과를 알려 드립니다." });
+  Logger.log(sent.ok ? "테스트 알림 전송 성공" : "전송 실패: " + sent.description);
+}
